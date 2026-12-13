@@ -141,6 +141,8 @@ describe('cyber views when cyber.enabled is true', () => {
   it('exposes Cyber tab, Cmd+6, CommandPalette entry, tool pages, Runs, Board, and Companion', async () => {
     setAgentInfo({ name: 'Dyson Cyber', cyber: { enabled: true } });
     const client = makeStubClient();
+    // Keep cold module loading outside the navigation assertion's timeout.
+    await import('../cyber/CyberWorkspace.jsx');
     renderApp(client);
 
     const nav = screen.getByRole('navigation', { name: 'Workspace' });
