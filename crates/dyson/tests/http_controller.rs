@@ -1100,6 +1100,7 @@ async fn admin_configure_multi_patch_replaces_config_once() {
                 "name": "multi",
                 "task": "run once",
                 "instance_id": "i-multi",
+                "provider_name": "openrouter",
                 "models": ["openai/gpt-5"],
                 "proxy_token": "pt_aaaadeadbeefcafebabe1234567890ab",
                 "proxy_base": "https://swarm.test/llm/openrouter",
