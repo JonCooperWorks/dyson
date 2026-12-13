@@ -48,6 +48,7 @@ function inlineCss() {
 // frontend can be designed without spinning the Rust backend.  Mock is
 // disabled by default; production builds never see it (apply: 'serve').
 const useMock = process.env.VITE_DYSON_MOCK === '1';
+const junitReport = process.env.DYSON_VITEST_JUNIT_FILE;
 
 export default defineConfig({
   plugins: [react(), inlineCss(), ...(useMock ? [dysonMock()] : [])],
@@ -63,6 +64,10 @@ export default defineConfig({
   // actually rendered.
   test: {
     environment: 'jsdom',
+    ...(junitReport && {
+      reporters: ['default', 'junit'],
+      outputFile: { junit: junitReport },
+    }),
   },
   server: {
     port: 5173,

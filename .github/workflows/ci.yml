@@ -37,9 +37,44 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Test workspace
+        id: workspace-tests
+        env:
+          DYSON_VITEST_JUNIT_FILE: ${{ runner.temp }}/dyson-rust-vitest.xml
         run: cargo test --workspace --all-targets
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Summarize frontend failures in workspace tests
+        if: ${{ !cancelled() && steps.workspace-tests.outcome == 'failure' }}
+        run: |
+          python3 - "$RUNNER_TEMP/dyson-rust-vitest.xml" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import html
+          import sys
+          import xml.etree.ElementTree as ET
+
+          try:
+              report = ET.parse(sys.argv[1])
+          except (FileNotFoundError, ET.ParseError):
+              sys.exit(0)
+
+          failures = [
+              case for case in report.iter("testcase")
+              if case.find("failure") is not None or case.find("error") is not None
+          ]
+          if failures:
+              print("### Frontend tests failed during Cargo workspace tests\n")
+              for case in failures[:10]:
+                  label = " ".join(f"{case.get('classname', '')} {case.get('name', '')}".split())
+                  print(f"- <code>{html.escape(label[:300])}</code>")
+              if len(failures) > 10:
+                  print(f"\n{len(failures) - 10} more failures in the Vitest report.")
+          PY
+      - name: Upload workspace Vitest report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-workspace-vitest
+          path: ${{ runner.temp }}/dyson-rust-vitest.xml
+          if-no-files-found: ignore
 
   frontend:
     runs-on: ubuntu-latest
@@ -56,4 +91,15 @@ jobs:
           cache-dependency-path: crates/dyson/src/controller/http/web/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm test
+        env:
+          DYSON_VITEST_JUNIT_FILE: ${{ runner.temp }}/dyson-frontend-test-vitest.xml
       - run: npm run build
+        env:
+          DYSON_VITEST_JUNIT_FILE: ${{ runner.temp }}/dyson-frontend-build-vitest.xml
+      - name: Upload standalone frontend Vitest reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frontend-vitest
+          path: ${{ runner.temp }}/dyson-frontend-*-vitest.xml
+          if-no-files-found: ignore
