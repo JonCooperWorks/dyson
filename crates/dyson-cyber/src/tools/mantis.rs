@@ -230,7 +230,9 @@ fn private_branches(url: &str) -> Result<Value, String> {
         std::path::Path::new(crate::launcher_env::DEFAULT_LAUNCHER_ENV),
         std::path::Path::new(crate::launcher_env::DEFAULT_MCP_CONFIG),
     );
-    let output = cmd.output().map_err(|_| "Could not run Mantis".to_owned())?;
+    let output = cmd
+        .output()
+        .map_err(|_| "Could not run Mantis".to_owned())?;
     if output.status.code() == Some(124) {
         return Err(format!("{url} did not answer within 120 seconds"));
     }

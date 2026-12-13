@@ -1,6 +1,8 @@
 //! Run controls use the same authenticated dispatch path as ordinary turns.
 use super::super::{
-    responses::{Resp, bad_request, json_error, json_ok, not_found, read_json_capped, safe_store_id},
+    responses::{
+        Resp, bad_request, json_error, json_ok, not_found, read_json_capped, safe_store_id,
+    },
     state::HttpState,
     wire::MAX_SMALL_BODY,
 };

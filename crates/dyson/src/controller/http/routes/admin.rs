@@ -406,12 +406,9 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
                     .filter(|(_, spec)| {
                         spec.as_object().is_some_and(|obj| {
                             obj.get("command").is_none()
-                                && obj
-                                    .get("url")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|u| {
-                                        u.starts_with("http://") || u.starts_with("https://")
-                                    })
+                                && obj.get("url").and_then(Value::as_str).is_some_and(|u| {
+                                    u.starts_with("http://") || u.starts_with("https://")
+                                })
                         })
                     })
                     .map(|(k, v)| (k.clone(), v.clone()))

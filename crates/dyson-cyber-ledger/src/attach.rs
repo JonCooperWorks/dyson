@@ -15,9 +15,9 @@ use crate::error::{LedgerError, Result};
 use crate::ids::{EventId, plain};
 use crate::index::{LinkRow, decode, link_row};
 use crate::ledger::Ledger;
-use dyson_common::cyber_ledger::AttachedRole;
 use crate::model::{ActorKind, Draft, Event, EventKind, RefKind};
 use crate::viewer::{ATTACHMENT_WRITE_BUDGET, Caller, Viewer, WriteBudget};
+use dyson_common::cyber_ledger::AttachedRole;
 
 /// Default attachment lifetime.
 pub const ATTACHMENT_DEFAULT: Duration = Duration::from_hours(24);

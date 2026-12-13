@@ -261,7 +261,10 @@ pub async fn create_skills_with_cyber(
             }
             crate::config::SkillConfig::Mcp(cfg) => {
                 if cyber_mode
-                    && matches!(cfg.transport, crate::config::McpTransportConfig::Stdio { .. })
+                    && matches!(
+                        cfg.transport,
+                        crate::config::McpTransportConfig::Stdio { .. }
+                    )
                 {
                     tracing::warn!(
                         server = cfg.name,
@@ -348,9 +351,7 @@ pub async fn create_skills_with_cyber(
     // Disabled in cyber mode (no local/script skills).
     let mut skill_list: Vec<local::SkillListEntry> = Vec::new();
 
-    if !cyber_mode
-        && let Some(ws) = workspace
-    {
+    if !cyber_mode && let Some(ws) = workspace {
         for dir in ws.skill_dirs() {
             match local::LocalSkill::from_dir(&dir) {
                 Ok(skill) => {

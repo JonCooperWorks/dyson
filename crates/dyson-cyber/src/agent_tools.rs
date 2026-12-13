@@ -60,9 +60,7 @@ pub fn filter_agent_arguments(schema: &Value, input: &Value) -> Result<Value, St
     let Value::Object(fields) = input else {
         return Err("Arguments must be a JSON object".into());
     };
-    let declared = schema
-        .get("properties")
-        .and_then(Value::as_object);
+    let declared = schema.get("properties").and_then(Value::as_object);
     Ok(Value::Object(
         fields
             .iter()
@@ -309,14 +307,9 @@ pub fn read_run_report(runs: &Runs, arguments: &Value) -> Result<String, String>
         });
     };
     let bytes = runs.file(id, file).map_err(not_found)?;
-    let offset = usize::try_from(
-        arguments
-            .get("offset")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    )
-    .unwrap_or(usize::MAX)
-    .min(bytes.len());
+    let offset = usize::try_from(arguments.get("offset").and_then(Value::as_u64).unwrap_or(0))
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
     let end = (offset + REPORT_CHUNK).min(bytes.len());
     let mut text = String::from_utf8_lossy(&bytes[offset..end]).into_owned();
     if end < bytes.len() {

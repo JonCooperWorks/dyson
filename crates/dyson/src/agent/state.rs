@@ -205,7 +205,8 @@ impl ToolRegistry {
         self.tools.retain(|name, _| allowed(name));
         self.tool_to_skill
             .retain(|name, _| self.tools.contains_key(name));
-        self.definitions.retain(|def| self.tools.contains_key(&def.name));
+        self.definitions
+            .retain(|def| self.tools.contains_key(&def.name));
         self.cached_tokens = self
             .definitions
             .iter()

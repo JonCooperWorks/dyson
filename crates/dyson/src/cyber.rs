@@ -300,7 +300,9 @@ impl CyberRuntime {
                 let guard = bindings.lock().unwrap_or_else(|e| e.into_inner());
                 guard
                     .iter()
-                    .find(|(chat_id, _)| ledger_session_id(chat_id) == sid || chat_id.as_str() == sid)
+                    .find(|(chat_id, _)| {
+                        ledger_session_id(chat_id) == sid || chat_id.as_str() == sid
+                    })
                     .map(|(_, b)| SessionFact {
                         user_id: Some(b.user_id.clone()),
                         investigation: Some(b.investigation.clone()),
@@ -567,7 +569,10 @@ mod tests {
             "request_run",
             "skill_evil",
         ] {
-            assert!(!is_cyber_tool_allowed(banned, &remote), "{banned} must be denied");
+            assert!(
+                !is_cyber_tool_allowed(banned, &remote),
+                "{banned} must be denied"
+            );
         }
     }
 
@@ -588,7 +593,9 @@ mod tests {
         let outside = dir.path().join("dyson.json");
         std::fs::write(&outside, "{}").unwrap();
 
-        assert!(validate_cyber_read_path(&ws, &ws.join("src/app.py").canonicalize().unwrap()).is_ok());
+        assert!(
+            validate_cyber_read_path(&ws, &ws.join("src/app.py").canonicalize().unwrap()).is_ok()
+        );
         assert!(
             validate_cyber_read_path(&ws, &ws.join("kb/wiki/notes.md").canonicalize().unwrap())
                 .is_ok()

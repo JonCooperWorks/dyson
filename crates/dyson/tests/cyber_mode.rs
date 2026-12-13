@@ -32,8 +32,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dyson::agent::continuation::{HumanAction, HumanAnswer, RunCheckpoint};
 use dyson::agent::SilentOutput;
+use dyson::agent::continuation::{HumanAction, HumanAnswer, RunCheckpoint};
 use dyson::auth::{Auth, Credential, DangerousNoAuth, HashedBearerAuth};
 use dyson::config::{
     BuiltinSkillConfig, ChatHistoryConfig, ControllerConfig, CyberConfig, LlmProvider,
@@ -99,20 +99,15 @@ impl LlmClient for ScriptedLlm {
         _tool_instances: &HashMap<String, Arc<dyn Tool>>,
         _config: &CompletionConfig,
     ) -> dyson_core::error::Result<StreamResponse> {
-        let events = self
-            .turns
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| {
-                vec![
-                    StreamEvent::TextDelta("done".to_owned()),
-                    StreamEvent::MessageComplete {
-                        stop_reason: StopReason::EndTurn,
-                        output_tokens: Some(1),
-                    },
-                ]
-            });
+        let events = self.turns.lock().unwrap().pop_front().unwrap_or_else(|| {
+            vec![
+                StreamEvent::TextDelta("done".to_owned()),
+                StreamEvent::MessageComplete {
+                    stop_reason: StopReason::EndTurn,
+                    output_tokens: Some(1),
+                },
+            ]
+        });
         Ok(StreamResponse {
             stream: Box::pin(tokio_stream::iter(events.into_iter().map(Ok))),
             tool_mode: ToolMode::Execute,
@@ -167,16 +162,17 @@ async fn http_req(
 
 async fn resp_json(resp: Response<Incoming>) -> Value {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-        panic!(
-            "invalid json ({e}): {}",
-            String::from_utf8_lossy(&bytes)
-        )
-    })
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("invalid json ({e}): {}", String::from_utf8_lossy(&bytes)))
 }
 
 async fn resp_bytes(resp: Response<Incoming>) -> Vec<u8> {
-    resp.into_body().collect().await.unwrap().to_bytes().to_vec()
+    resp.into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec()
 }
 
 fn write_executable(dir: &Path, name: &str, script: &str) {
@@ -224,7 +220,12 @@ fn make_base_settings(root: &Path, cyber_enabled: bool, launchers_dir: Option<&P
         enabled: cyber_enabled,
         runs_dir: Some(workspace.join("kb/testing").to_string_lossy().into_owned()),
         ledger_dir: Some(workspace.join("kb/ledger").to_string_lossy().into_owned()),
-        ledger_state_dir: Some(workspace.join(".glitch-ledger").to_string_lossy().into_owned()),
+        ledger_state_dir: Some(
+            workspace
+                .join(".glitch-ledger")
+                .to_string_lossy()
+                .into_owned(),
+        ),
         ledger_socket: Some(run_dir.join("ledger.sock").to_string_lossy().into_owned()),
         ledger_cap_dir: Some(run_dir.join("cap").to_string_lossy().into_owned()),
         launcher_env_path: Some(run_dir.join("launcher.env").to_string_lossy().into_owned()),
@@ -263,7 +264,14 @@ impl LlmClient for ArcLlm {
         config: &CompletionConfig,
     ) -> dyson_core::error::Result<StreamResponse> {
         self.0
-            .stream(messages, system, system_suffix, tools, tool_instances, config)
+            .stream(
+                messages,
+                system,
+                system_suffix,
+                tools,
+                tool_instances,
+                config,
+            )
             .await
     }
 }
@@ -556,7 +564,11 @@ async fn cyber_mode_on_restricts_tools_at_registration_and_dispatch_and_confines
         fn input_schema(&self) -> Value {
             json!({"type": "object"})
         }
-        async fn run(&self, _: &Value, _: &ToolContext) -> dyson_core::error::Result<dyson::tool::ToolOutput> {
+        async fn run(
+            &self,
+            _: &Value,
+            _: &ToolContext,
+        ) -> dyson_core::error::Result<dyson::tool::ToolOutput> {
             panic!("bash must never run in cyber mode");
         }
     }
@@ -574,15 +586,19 @@ async fn cyber_mode_on_restricts_tools_at_registration_and_dispatch_and_confines
     let outside_secret = dir.path().join("dyson.json");
     std::fs::write(&outside_secret, "{\"bearer\":\"secret\"}").unwrap();
 
-    let cyber_sandbox = CyberSandbox::new(
-        Arc::clone(agent.sandbox()),
-        ws.clone(),
-        HashSet::new(),
-    );
+    let cyber_sandbox = CyberSandbox::new(Arc::clone(agent.sandbox()), ws.clone(), HashSet::new());
     let mut ctx = ToolContext::new(ws.clone());
     ctx.cyber_workspace = Some(ws.clone());
 
-    for banned in ["bash", "write_file", "edit_file", "pentester", "coder", "request_run", "skill_evil"] {
+    for banned in [
+        "bash",
+        "write_file",
+        "edit_file",
+        "pentester",
+        "coder",
+        "request_run",
+        "skill_evil",
+    ] {
         let dec = cyber_sandbox.check(banned, &json!({}), &ctx).await.unwrap();
         assert!(
             matches!(dec, SandboxDecision::Deny { .. }),
@@ -836,8 +852,7 @@ async fn cyber_live_target_waits_for_approval_and_marks_output_untrusted() {
     };
 
     // --- Part A: Decline path never launches ---
-    let mut decline_agent =
-        make_agent(vec![live_call_turn(), final_turn()], "chat-decline").await;
+    let mut decline_agent = make_agent(vec![live_call_turn(), final_turn()], "chat-decline").await;
     let mut out = SilentOutput;
     let paused = decline_agent
         .run_detailed("scan the site", &mut out)
@@ -868,8 +883,7 @@ async fn cyber_live_target_waits_for_approval_and_marks_output_untrusted() {
     );
 
     // --- Part B: Invalid boundary rejected; valid Accept launches & wraps untrusted ---
-    let mut approve_agent =
-        make_agent(vec![live_call_turn(), final_turn()], "chat-approve").await;
+    let mut approve_agent = make_agent(vec![live_call_turn(), final_turn()], "chat-approve").await;
     let paused = approve_agent
         .run_detailed("scan the site", &mut out)
         .await
@@ -933,7 +947,11 @@ async fn cyber_live_target_waits_for_approval_and_marks_output_untrusted() {
         .unwrap();
     assert_eq!(finished.status, RunStatus::Completed);
     let runs = cyber.runs.list(None);
-    assert_eq!(runs.len(), 1, "expected exactly 1 launched run after approval");
+    assert_eq!(
+        runs.len(),
+        1,
+        "expected exactly 1 launched run after approval"
+    );
     assert_eq!(runs[0].harness, "strix");
     assert_eq!(runs[0].user_id.as_deref(), Some("alice"));
 
@@ -1046,8 +1064,8 @@ async fn cyber_launcher_children_do_not_inherit_secrets_and_env_files_are_0600()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let dumped = std::fs::read_to_string(cyber.runs.directory(&run.id).unwrap().join("env.txt"))
-        .unwrap();
+    let dumped =
+        std::fs::read_to_string(cyber.runs.directory(&run.id).unwrap().join("env.txt")).unwrap();
     let keys: HashSet<&str> = dumped
         .lines()
         .filter_map(|line| line.split_once('=').map(|(k, _)| k))
@@ -1165,7 +1183,11 @@ async fn cyber_configure_mismatch_provider_auth_and_non_swarm_model_are_refused(
     // Provider-auth routes are refused (403) in cyber mode.
     for (method, path, body) in [
         (Method::GET, "/api/provider-auth/codex", None),
-        (Method::POST, "/api/provider-auth/codex", Some(b"{}".to_vec())),
+        (
+            Method::POST,
+            "/api/provider-auth/codex",
+            Some(b"{}".to_vec()),
+        ),
         (Method::DELETE, "/api/provider-auth/claude", None),
         (
             Method::POST,
@@ -1328,7 +1350,14 @@ async fn cyber_peer_guard_drops_container_bridge_and_blocks_spoofed_local_user()
         (SWARM_USER_ID_HEADER, "alice"),
         (DYSON_CSRF_HEADER, "1"),
     ];
-    let inv = http_req(&local_base, Method::GET, "/api/cyber/investigations", &spoofed, None).await;
+    let inv = http_req(
+        &local_base,
+        Method::GET,
+        "/api/cyber/investigations",
+        &spoofed,
+        None,
+    )
+    .await;
     assert_eq!(
         inv.status(),
         StatusCode::NOT_FOUND,
@@ -1420,7 +1449,8 @@ async fn cyber_http_ownership_plain_text_ws_terminal_idle_flush_and_internal_mcp
     ];
 
     // GET /api/agent reports cyber.enabled = true.
-    let agent_info = resp_json(http_req(&base, Method::GET, "/api/agent", &alice, None).await).await;
+    let agent_info =
+        resp_json(http_req(&base, Method::GET, "/api/agent", &alice, None).await).await;
     assert_eq!(agent_info["cyber"]["enabled"], true);
 
     // Missing CSRF header on cyber mutation is rejected (400).
@@ -1428,7 +1458,10 @@ async fn cyber_http_ownership_plain_text_ws_terminal_idle_flush_and_internal_mcp
         &base,
         Method::POST,
         "/api/cyber/investigations",
-        &[("authorization", auth_hdr.as_str()), (SWARM_USER_ID_HEADER, "alice")],
+        &[
+            ("authorization", auth_hdr.as_str()),
+            (SWARM_USER_ID_HEADER, "alice"),
+        ],
         Some(serde_json::to_vec(&json!({"title": "t", "target_description": "d"})).unwrap()),
     )
     .await;
@@ -1450,10 +1483,7 @@ async fn cyber_http_ownership_plain_text_ws_terminal_idle_flush_and_internal_mcp
     )
     .await;
     assert_eq!(inv_resp.status(), StatusCode::CREATED);
-    let inv_id = resp_json(inv_resp).await["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let inv_id = resp_json(inv_resp).await["id"].as_str().unwrap().to_owned();
 
     let bob_inv = http_req(
         &base,
@@ -1550,7 +1580,10 @@ async fn cyber_http_ownership_plain_text_ws_terminal_idle_flush_and_internal_mcp
         file_resp.headers().get("x-content-type-options").unwrap(),
         "nosniff"
     );
-    assert_eq!(file_resp.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(
+        file_resp.headers().get("cache-control").unwrap(),
+        "no-store"
+    );
     let file_csp = file_resp
         .headers()
         .get("content-security-policy")
@@ -1613,7 +1646,14 @@ async fn cyber_http_ownership_plain_text_ws_terminal_idle_flush_and_internal_mcp
     .await;
     assert_eq!(att_retry.status(), StatusCode::OK);
 
-    let mcp_get = http_req(&base, Method::GET, "/internal/ledger/mcp", &attach_headers, None).await;
+    let mcp_get = http_req(
+        &base,
+        Method::GET,
+        "/internal/ledger/mcp",
+        &attach_headers,
+        None,
+    )
+    .await;
     assert_eq!(mcp_get.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(mcp_get.headers().get("allow").unwrap(), "POST");
 
@@ -1680,10 +1720,8 @@ async fn cyber_http_ownership_plain_text_ws_terminal_idle_flush_and_internal_mcp
     let (mut ws, _upgrade_resp) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
 
     // Check /api/admin/idle reports attached_terminals >= 1 and active_cyber_runs.
-    let idle_attached = resp_json(
-        http_req(&base, Method::GET, "/api/admin/idle", &admin_hdrs, None).await,
-    )
-    .await;
+    let idle_attached =
+        resp_json(http_req(&base, Method::GET, "/api/admin/idle", &admin_hdrs, None).await).await;
     assert_eq!(idle_attached["attached_terminals"], 1);
     assert_eq!(idle_attached["active_cyber_runs"], 0);
     assert_eq!(idle_attached["idle"], false);

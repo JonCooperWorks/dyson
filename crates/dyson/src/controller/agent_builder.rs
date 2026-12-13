@@ -56,8 +56,7 @@ pub async fn build_agent_with_cyber(
     // --- Private / Cyber agent ---
 
     let workspace = crate::workspace::create_workspace(&settings.workspace)?;
-    let workspace_root =
-        crate::util::resolve_tilde(settings.workspace.connection_string.expose());
+    let workspace_root = crate::util::resolve_tilde(settings.workspace.connection_string.expose());
 
     let mut agent_settings = settings.agent.clone();
 

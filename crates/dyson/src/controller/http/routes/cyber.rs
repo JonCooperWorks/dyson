@@ -224,11 +224,7 @@ struct Filing {
     read: Vec<String>,
 }
 
-fn extract_filing(
-    request: &mut Value,
-    who: &Who,
-    allow_read: bool,
-) -> RouteResult<Option<Filing>> {
+fn extract_filing(request: &mut Value, who: &Who, allow_read: bool) -> RouteResult<Option<Filing>> {
     let Value::Object(fields) = request else {
         return Ok(None);
     };
@@ -363,9 +359,7 @@ pub(super) async fn dispatch_api(
         (&Method::GET, ["investigations", id, "threads", event_id]) => {
             get_thread(&cyber, &who, id, event_id, &query).await
         }
-        (&Method::GET, ["investigations", id, "findings"]) => {
-            list_findings(&cyber, &who, id).await
-        }
+        (&Method::GET, ["investigations", id, "findings"]) => list_findings(&cyber, &who, id).await,
         (&Method::GET, ["investigations", id, "targets"]) => list_targets(&cyber, &who, id).await,
         (&Method::GET, ["investigations", id, "targets", target_id]) => {
             get_target(&cyber, &who, id, target_id).await
@@ -461,11 +455,7 @@ fn list_runs(cyber: &CyberRuntime, who: &Who, query: &str) -> Resp {
     json_ok(&runs)
 }
 
-async fn start_run(
-    req: Request<hyper::body::Incoming>,
-    cyber: &CyberRuntime,
-    who: &Who,
-) -> Resp {
+async fn start_run(req: Request<hyper::body::Incoming>, cyber: &CyberRuntime, who: &Who) -> Resp {
     let mut request = match read_json_object(req).await {
         Ok(r) => r,
         Err(resp) => return *resp,
@@ -646,10 +636,7 @@ fn terminal_socket(
     Response::from_parts(parts, body.boxed())
 }
 
-async fn bridge_terminal(
-    websocket: hyper_tungstenite::HyperWebsocket,
-    terminal: Arc<Terminal>,
-) {
+async fn bridge_terminal(websocket: hyper_tungstenite::HyperWebsocket, terminal: Arc<Terminal>) {
     let Ok(socket) = websocket.await else {
         return;
     };
@@ -906,7 +893,13 @@ async fn list_events(cyber: &CyberRuntime, who: &Who, id: &str, query: &str) -> 
         ledger.events_after(&viewer, id, after, limit).await
     } else {
         ledger
-            .wait_events(&viewer, id, after, limit, Duration::from_secs(wait.min(MAX_WAIT)))
+            .wait_events(
+                &viewer,
+                id,
+                after,
+                limit,
+                Duration::from_secs(wait.min(MAX_WAIT)),
+            )
             .await
     };
     reply(

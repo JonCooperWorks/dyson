@@ -21,8 +21,7 @@ use http::HeaderMap;
 
 pub use dyson_common::contracts::{
     SWARM_ATTACHMENT_EVIDENCE_HEADER as EVIDENCE_HEADER,
-    SWARM_ATTACHMENT_ID_HEADER as ATTACHMENT_HEADER,
-    SWARM_ATTACHMENT_ROLE_HEADER as ROLE_HEADER,
+    SWARM_ATTACHMENT_ID_HEADER as ATTACHMENT_HEADER, SWARM_ATTACHMENT_ROLE_HEADER as ROLE_HEADER,
     SWARM_INSTANCE_HOST_HEADER as INSTANCE_HOST_HEADER, SWARM_USER_ID_HEADER as USER_HEADER,
 };
 
@@ -100,9 +99,7 @@ impl PeerClassifier {
         bearer_authenticated: bool,
     ) -> Who {
         match stamped(headers, USER_HEADER) {
-            Some(user_id) if self.is_swarm(peer, bearer_authenticated) => {
-                Who::Operator { user_id }
-            }
+            Some(user_id) if self.is_swarm(peer, bearer_authenticated) => Who::Operator { user_id },
             _ => Who::Local,
         }
     }

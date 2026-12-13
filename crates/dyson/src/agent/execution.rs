@@ -732,7 +732,10 @@ impl Agent {
         if self.cyber_mode
             && !crate::cyber::is_cyber_tool_allowed(name, &self.cyber_remote_mcp_tools)
         {
-            tracing::warn!(tool = name, "cyber mode: denied disallowed tool at dispatch");
+            tracing::warn!(
+                tool = name,
+                "cyber mode: denied disallowed tool at dispatch"
+            );
             return Ok(ToolOutput::error(format!(
                 "Tool '{name}' is not permitted in cyber mode"
             )));

@@ -117,11 +117,10 @@ impl Tool for CyberHarnessTool {
             .boundaries_for_chat(chat_id, cyber.history.as_deref());
 
         let harness = Arc::clone(&self.harness);
-        let prepared = tokio::task::spawn_blocking(move || {
-            harness.prepare_agent_request(filtered, &grants)
-        })
-        .await
-        .map_err(|e| dyson_core::error::DysonError::tool(self.tool_name, e.to_string()))?;
+        let prepared =
+            tokio::task::spawn_blocking(move || harness.prepare_agent_request(filtered, &grants))
+                .await
+                .map_err(|e| dyson_core::error::DysonError::tool(self.tool_name, e.to_string()))?;
 
         let mut request = match prepared {
             Ok(req) => req,
@@ -166,19 +165,20 @@ impl Tool for CyberHarnessTool {
         // Only file in an investigation when BOTH a verified Swarm operator
         // user_id AND a bound investigation exist and pass `check_filing`.
         let filed_investigation = match (&cyber.user_id, &cyber.investigation) {
-            (Some(user), Some(inv)) => match cyber.runtime.ledger.check_filing(user, inv, &[]).await
-            {
-                Ok(()) => Some(inv.clone()),
-                Err(refusal) => {
-                    tracing::debug!(
-                        user,
-                        investigation = inv,
-                        status = refusal.status,
-                        "cyber harness: skipping investigation filing"
-                    );
-                    None
+            (Some(user), Some(inv)) => {
+                match cyber.runtime.ledger.check_filing(user, inv, &[]).await {
+                    Ok(()) => Some(inv.clone()),
+                    Err(refusal) => {
+                        tracing::debug!(
+                            user,
+                            investigation = inv,
+                            status = refusal.status,
+                            "cyber harness: skipping investigation filing"
+                        );
+                        None
+                    }
                 }
-            },
+            }
             _ => None,
         };
 

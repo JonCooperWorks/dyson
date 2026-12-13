@@ -867,6 +867,9 @@ mod tests {
         assert_eq!(controllers.len(), 1);
         assert_eq!(controllers[0]["type"], "http");
         assert_eq!(cfg["workspace"]["connection_string"], "/workspace");
-        assert_eq!(cfg["chat_history"]["connection_string"], "/var/lib/dyson/chats");
+        assert_eq!(
+            cfg["chat_history"]["connection_string"],
+            "/var/lib/dyson/chats"
+        );
     }
 }

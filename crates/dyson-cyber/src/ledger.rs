@@ -797,8 +797,7 @@ impl LedgerService {
             .await
             .ok()?;
         let principal =
-            Principal::session(user, &sid, investigation, Vec::new(), true, Some(budget))
-                .ok()?;
+            Principal::session(user, &sid, investigation, Vec::new(), true, Some(budget)).ok()?;
         let schemas = tool_schemas(&principal)["tools"]
             .as_array()
             .cloned()
@@ -1116,8 +1115,12 @@ mod tests {
             let status_json = Arc::clone(&status_json);
             Arc::new(move || Ok(status_json.lock().unwrap().clone()))
         };
-        let service =
-            LedgerService::start(test_settings(dir, Some(source)), Arc::clone(&runs), dir.join("sessions")).await;
+        let service = LedgerService::start(
+            test_settings(dir, Some(source)),
+            Arc::clone(&runs),
+            dir.join("sessions"),
+        )
+        .await;
         service.sync_mirror_now().await;
         let ledger = service.ledger().unwrap();
         assert!(ledger.gate().writable());

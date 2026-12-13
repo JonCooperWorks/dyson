@@ -661,8 +661,10 @@ async fn serve_loop_with_peer_override(
         // bridge interface (docker0 / br-* / cni* / veth*) immediately before
         // parsing any HTTP bytes.
         if let Some(ref cyber) = state.cyber
-            && let Some(iface) =
-                dyson_cyber::peers::container_peer(cyber.peer_classifier.routes_path(), peer_addr.ip())
+            && let Some(iface) = dyson_cyber::peers::container_peer(
+                cyber.peer_classifier.routes_path(),
+                peer_addr.ip(),
+            )
         {
             tracing::warn!(peer = %peer_addr, iface, "cyber peer guard: dropped container-bridge connection");
             drop(stream);

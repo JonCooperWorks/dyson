@@ -191,7 +191,10 @@ pub(in super::super) async fn get_skills(
     for sk in &settings.skills {
         if let crate::config::SkillConfig::Mcp(cfg) = sk {
             if state.cyber_enabled()
-                && matches!(cfg.transport, crate::config::McpTransportConfig::Stdio { .. })
+                && matches!(
+                    cfg.transport,
+                    crate::config::McpTransportConfig::Stdio { .. }
+                )
             {
                 continue;
             }

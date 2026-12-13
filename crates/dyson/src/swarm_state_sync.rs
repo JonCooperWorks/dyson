@@ -235,11 +235,7 @@ impl CyberSyncTracker {
 
     /// Hold `<workspace>/.glitch-ledger/replay.lock` exclusively and bump
     /// `replay.gen` once per replay while Swarm replays `kb/ledger/*`.
-    pub fn hold_ledger_blocking(
-        &self,
-        workspace: &Path,
-        wait: Duration,
-    ) -> std::io::Result<()> {
+    pub fn hold_ledger_blocking(&self, workspace: &Path, wait: Duration) -> std::io::Result<()> {
         let mut hold = self.ledger_hold.lock().unwrap_or_else(|e| e.into_inner());
         hold.acquire(workspace, wait)
     }
@@ -247,7 +243,12 @@ impl CyberSyncTracker {
     /// Update restore state from `/api/admin/configure`'s `state_restore` field
     /// (`"pending"`, `"complete"`, `"not_applicable"`, or absent) and release
     /// `replay.lock` once replay is no longer active.
-    pub fn note_configure(&self, workspace: &Path, state_restore: Option<&str>, instance_id: Option<&str>) {
+    pub fn note_configure(
+        &self,
+        workspace: &Path,
+        state_restore: Option<&str>,
+        instance_id: Option<&str>,
+    ) {
         let release = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.workspace.is_none() {
@@ -842,7 +843,12 @@ impl StateSyncWorker {
                 PushOutcome::Accepted => {
                     pushed += 1;
                     if let Some(tracker) = &self.cyber {
-                        tracker.record_accepted(tombstone.namespace, &key, &tombstone.rel_path, None);
+                        tracker.record_accepted(
+                            tombstone.namespace,
+                            &key,
+                            &tombstone.rel_path,
+                            None,
+                        );
                     }
                     self.sent.remove(&key);
                     self.retry.remove(&key);
@@ -947,7 +953,8 @@ impl StateSyncWorker {
             match dyson_native_history::strix::read_projection(&db).await {
                 Ok(sessions) => {
                     for (agent, bytes) in sessions {
-                        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > CYBER_MAX_SYNC_FILE_BYTES
+                        if u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+                            > CYBER_MAX_SYNC_FILE_BYTES
                         {
                             continue;
                         }
@@ -1002,7 +1009,8 @@ impl StateSyncWorker {
             match dyson_native_history::mantis::read_projection(&db, &source).await {
                 Ok(sessions) => {
                     for (session, bytes) in sessions {
-                        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > CYBER_MAX_SYNC_FILE_BYTES
+                        if u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+                            > CYBER_MAX_SYNC_FILE_BYTES
                         {
                             continue;
                         }
@@ -1814,7 +1822,10 @@ mod tests {
         assert!(tracker.ledger_held());
 
         let gen_path = dir.path().join(".glitch-ledger/replay.gen");
-        assert!(gen_path.exists(), "replay.gen must be written during replay");
+        assert!(
+            gen_path.exists(),
+            "replay.gen must be written during replay"
+        );
         let lock_file = std::fs::File::open(dir.path().join(".glitch-ledger/replay.lock")).unwrap();
         assert!(
             lock_file.try_lock().is_err(),
@@ -1917,9 +1928,7 @@ mod tests {
             .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
             .filter(|v| {
                 v["namespace"] == "chats"
-                    && v["path"]
-                        .as_str()
-                        .is_some_and(|p| p.starts_with("strix/"))
+                    && v["path"].as_str().is_some_and(|p| p.starts_with("strix/"))
             })
             .collect();
         let mantis_projected: Vec<Value> = all_reqs
@@ -1927,9 +1936,7 @@ mod tests {
             .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
             .filter(|v| {
                 v["namespace"] == "chats"
-                    && v["path"]
-                        .as_str()
-                        .is_some_and(|p| p.starts_with("mantis/"))
+                    && v["path"].as_str().is_some_and(|p| p.starts_with("mantis/"))
             })
             .collect();
         assert!(

@@ -43,7 +43,10 @@ pub(super) async fn list_servers(state: &HttpState) -> Resp {
         .filter_map(|s| match s {
             SkillConfig::Mcp(cfg) => {
                 if state.cyber_enabled()
-                    && matches!(cfg.transport, crate::config::McpTransportConfig::Stdio { .. })
+                    && matches!(
+                        cfg.transport,
+                        crate::config::McpTransportConfig::Stdio { .. }
+                    )
                 {
                     None
                 } else {

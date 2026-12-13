@@ -23,10 +23,7 @@ fn cyber_mind_path_allowed(rel_path: &str) -> bool {
     if parts.iter().any(|p| p.starts_with('.')) {
         return false;
     }
-    if parts.len() >= 2
-        && parts[0] == "kb"
-        && matches!(parts[1], "ledger" | "testing" | "glitch")
-    {
+    if parts.len() >= 2 && parts[0] == "kb" && matches!(parts[1], "ledger" | "testing" | "glitch") {
         return false;
     }
     true

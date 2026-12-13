@@ -6,8 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use dyson_common::cyber_ledger::AttachedRole;
 use crate::model::{ActorKind, EventKind};
+use dyson_common::cyber_ledger::AttachedRole;
 
 /// The state an alias or relation event sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

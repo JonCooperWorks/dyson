@@ -75,7 +75,8 @@ impl Sandbox for CyberSandbox {
             });
         }
 
-        if tool_name != "exploit_builder" && CYBER_BUILTIN_TOOLS.contains(&tool_name)
+        if tool_name != "exploit_builder"
+            && CYBER_BUILTIN_TOOLS.contains(&tool_name)
             && let Err(reason) = check_input_paths(&self.workspace, &ctx.working_dir, input)
         {
             return Ok(SandboxDecision::Deny { reason });

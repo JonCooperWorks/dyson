@@ -22,7 +22,6 @@ use crate::error::{LedgerError, QuotaScope, Result};
 use crate::findings::FindingStatus;
 use crate::ids::{EventId, new_id, now, plain, sha256_hex, valid_id};
 use crate::ledger::{Inv, Ledger, Manifest, RestoreSignal, Writer, write_atomically};
-use dyson_common::cyber_ledger::{AttachedRole, RUN_REQUEST_INSTRUCTION_MAX};
 use crate::model::{
     Actor, ActorKind, Draft, Event, EventKind, MAX_BODY, MAX_LINE, MAX_REFS, Ref, RefKind, SCHEMA,
     Taint, valid_harness,
@@ -31,6 +30,7 @@ use crate::segment::{self, Active, genesis, segment_name};
 use crate::targets::{Relation, TargetKey, TargetType, normalise, product_value};
 use crate::tasks::TaskCheck;
 use crate::viewer::Caller;
+use dyson_common::cyber_ledger::{AttachedRole, RUN_REQUEST_INSTRUCTION_MAX};
 
 /// What the operator gives when creating an investigation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

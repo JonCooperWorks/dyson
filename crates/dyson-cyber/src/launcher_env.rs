@@ -175,10 +175,7 @@ fn ensure_private_parent(path: &Path) -> io::Result<()> {
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     ensure_private_parent(path)?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let mut file = OpenOptions::new()
@@ -303,8 +300,8 @@ pub fn write_mcp_servers(
         }
         projected.insert(name.clone(), Value::Object(entry));
     }
-    let bytes = serde_json::to_vec_pretty(&json!({ "mcpServers": projected }))
-        .map_err(io::Error::other)?;
+    let bytes =
+        serde_json::to_vec_pretty(&json!({ "mcpServers": projected })).map_err(io::Error::other)?;
     write_private_atomic(path, &bytes)
 }
 
@@ -530,7 +527,10 @@ mod tests {
             normalize_swarm_llm_upstream("https://swarm.example/llm/").as_deref(),
             Some("https://swarm.example/llm")
         );
-        assert_eq!(normalize_swarm_llm_upstream("ftp://swarm.example/llm"), None);
+        assert_eq!(
+            normalize_swarm_llm_upstream("ftp://swarm.example/llm"),
+            None
+        );
         assert_eq!(normalize_swarm_llm_upstream(""), None);
     }
 

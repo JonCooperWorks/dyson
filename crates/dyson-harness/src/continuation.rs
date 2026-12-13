@@ -153,9 +153,15 @@ mod tests {
             }))
             .unwrap();
         assert!(waiting.reduce(Transition::Answer("wrong".into())).is_err());
-        assert!(waiting.reduce(Transition::Reexecute("wrong".into())).is_err());
+        assert!(
+            waiting
+                .reduce(Transition::Reexecute("wrong".into()))
+                .is_err()
+        );
         assert!(waiting.reduce(Transition::Resume).is_err());
-        let reexec = waiting.reduce(Transition::Reexecute(call.id.clone())).unwrap();
+        let reexec = waiting
+            .reduce(Transition::Reexecute(call.id.clone()))
+            .unwrap();
         assert_eq!(reexec.state, RunState::Running);
         assert_eq!(reexec.pending.len(), 1);
         let answered = waiting.reduce(Transition::Answer(call.id.clone())).unwrap();

@@ -69,24 +69,25 @@ mod tests {
     async fn swarm() -> (u16, Seen) {
         let seen: Seen = Arc::default();
         let record = seen.clone();
-        let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: String| {
-            let record = record.clone();
-            async move {
-                let header = |name: &str| {
-                    headers
-                        .get(name)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned)
-                };
-                record.lock().unwrap().push((
-                    uri.to_string(),
-                    header("authorization"),
-                    header(HEADER),
-                    body,
-                ));
-                (StatusCode::CREATED, axum::Json(json!({"ok": true})))
-            }
-        });
+        let app =
+            axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: String| {
+                let record = record.clone();
+                async move {
+                    let header = |name: &str| {
+                        headers
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned)
+                    };
+                    record.lock().unwrap().push((
+                        uri.to_string(),
+                        header("authorization"),
+                        header(HEADER),
+                        body,
+                    ));
+                    (StatusCode::CREATED, axum::Json(json!({"ok": true})))
+                }
+            });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

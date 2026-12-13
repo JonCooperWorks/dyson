@@ -666,15 +666,18 @@ fn launcher_children_get_explicit_env_and_never_inherit_dyson_secrets() {
     wait_done(&runs);
     let out = String::from_utf8(runs.output(&run.id).unwrap()).unwrap();
     assert!(
-        out.lines().any(|l| l == format!("DYSON_LAUNCHER_ENV={}", env_file.display())),
+        out.lines()
+            .any(|l| l == format!("DYSON_LAUNCHER_ENV={}", env_file.display())),
         "missing DYSON_LAUNCHER_ENV: {out}"
     );
     assert!(
-        out.lines().any(|l| l == format!("DYSON_MCP_CONFIG={}", mcp_file.display())),
+        out.lines()
+            .any(|l| l == format!("DYSON_MCP_CONFIG={}", mcp_file.display())),
         "missing DYSON_MCP_CONFIG: {out}"
     );
     assert!(
-        out.lines().any(|l| l == format!("DYSON_TEST_WORKDIR={}", temp.path().join(&run.id).display())),
+        out.lines()
+            .any(|l| l == format!("DYSON_TEST_WORKDIR={}", temp.path().join(&run.id).display())),
         "missing DYSON_TEST_WORKDIR: {out}"
     );
     for secret_prefix in [

@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::error::{LedgerError, Result};
 use crate::ids::{plain, user_key, valid_id, valid_user_id};
-use dyson_common::cyber_ledger::AttachedRole;
 use crate::model::{Actor, ActorKind, valid_harness};
+use dyson_common::cyber_ledger::AttachedRole;
 
 /// Writes per run capability.
 pub const RUN_WRITE_BUDGET: u32 = 200;

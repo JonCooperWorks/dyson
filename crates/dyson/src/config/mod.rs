@@ -184,14 +184,18 @@ impl CyberConfig {
         self.launcher_env_path
             .as_deref()
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(dyson_cyber::launcher_env::DEFAULT_LAUNCHER_ENV))
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(dyson_cyber::launcher_env::DEFAULT_LAUNCHER_ENV)
+            })
     }
 
     pub fn mcp_config_path(&self) -> std::path::PathBuf {
         self.mcp_config_path
             .as_deref()
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(dyson_cyber::launcher_env::DEFAULT_MCP_CONFIG))
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(dyson_cyber::launcher_env::DEFAULT_MCP_CONFIG)
+            })
     }
 
     pub fn identity_forward_bind(&self) -> Option<String> {
