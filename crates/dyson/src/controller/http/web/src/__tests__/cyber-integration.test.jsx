@@ -1,5 +1,5 @@
 import React from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../components/app.jsx';
 import { ElicitationModal } from '../components/ElicitationModal.jsx';
@@ -80,6 +80,15 @@ function renderApp(client) {
   );
 }
 
+// The app loads these lazily.  Load them once up front so a cold module
+// load never eats into a waitFor timeout in any test below.
+beforeAll(async () => {
+  await Promise.all([
+    import('../cyber/CyberWorkspace.jsx'),
+    import('../cyber/ConversationFiling.jsx'),
+  ]);
+});
+
 beforeEach(() => {
   window.location.hash = '#/c/c1';
   __resetAppStoreForTests();
@@ -141,8 +150,6 @@ describe('cyber views when cyber.enabled is true', () => {
   it('exposes Cyber tab, Cmd+6, CommandPalette entry, tool pages, Runs, Board, and Companion', async () => {
     setAgentInfo({ name: 'Dyson Cyber', cyber: { enabled: true } });
     const client = makeStubClient();
-    // Keep cold module loading outside the navigation assertion's timeout.
-    await import('../cyber/CyberWorkspace.jsx');
     renderApp(client);
 
     const nav = screen.getByRole('navigation', { name: 'Workspace' });
