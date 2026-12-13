@@ -1,5 +1,5 @@
 import React from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../components/app.jsx';
 import { ElicitationModal } from '../components/ElicitationModal.jsx';
@@ -80,6 +80,15 @@ function renderApp(client) {
   );
 }
 
+// The app loads these lazily.  Load them once up front so a cold module
+// load never eats into a waitFor timeout in any test below.
+beforeAll(async () => {
+  await Promise.all([
+    import('../cyber/CyberWorkspace.jsx'),
+    import('../cyber/ConversationFiling.jsx'),
+  ]);
+});
+
 beforeEach(() => {
   window.location.hash = '#/c/c1';
   __resetAppStoreForTests();
@@ -152,10 +161,33 @@ describe('cyber views when cyber.enabled is true', () => {
     expect(items.filter(i => i.kind === 'View').map(i => i.label)).toContain('Cyber');
 
     // Cmd+6 switches into Cyber workspace and renders Strix + sidebar.
-    fireEvent.keyDown(window, { key: '6', metaKey: true });
-    await waitFor(() => {
-      expect(screen.getByRole('navigation', { name: 'Cyber' })).toBeTruthy();
-    });
+    let browserError;
+    const onError = event => { browserError = event.message; };
+    const onRejection = event => { browserError = String(event.reason); };
+    window.addEventListener('error', onError);
+    window.addEventListener('unhandledrejection', onRejection);
+    const started = performance.now();
+    try {
+      fireEvent.keyDown(window, { key: '6', metaKey: true });
+      await waitFor(() => {
+        expect(screen.getByRole('navigation', { name: 'Cyber' })).toBeTruthy();
+      }, {
+        onTimeout(error) {
+          const state = {
+            hash: window.location.hash,
+            selectedTab: nav.querySelector('[aria-current="page"]')?.getAttribute('aria-label'),
+            loading: Boolean(screen.queryByTestId('cyber-workspace-loading')),
+            elapsedMs: Math.round(performance.now() - started),
+            browserError: browserError?.slice(0, 300) ?? null,
+          };
+          error.message = 'Cyber navigation timeout: ' + JSON.stringify(state) + '\n' + error.message;
+          return error;
+        },
+      });
+    } finally {
+      window.removeEventListener('error', onError);
+      window.removeEventListener('unhandledrejection', onRejection);
+    }
     await waitFor(() => {
       expect(screen.getByRole('link', { name: /Strix/ })).toBeTruthy();
       expect(screen.getByRole('link', { name: /Mantis/ })).toBeTruthy();

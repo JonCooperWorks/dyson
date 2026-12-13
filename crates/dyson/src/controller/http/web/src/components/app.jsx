@@ -324,7 +324,7 @@ function App() {
       )}
       {view === 'cyber' && cyberEnabled && (
         <main className="body no-left no-right cyber-body">
-          <Suspense fallback={<div/>}>
+          <Suspense fallback={<div data-testid="cyber-workspace-loading"/>}>
             <CyberWorkspace
               path={cyberPath}
               showSide={showLeft}
