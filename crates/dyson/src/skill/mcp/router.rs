@@ -89,6 +89,32 @@ impl NotificationRouter {
         serde_json::json!({ "roots": roots })
     }
 
+    fn emit_alert_log(&self, level: &str, logger: Option<&str>, data: &str) {
+        if level == "warning" {
+            tracing::warn!(
+                server = %self.server_name, logger, mcp_level = level, "{data}"
+            );
+        } else {
+            // syslog: emergency/alert/critical/error -> ERROR
+            tracing::error!(
+                server = %self.server_name, logger, mcp_level = level, "{data}"
+            );
+        }
+    }
+
+    fn emit_diagnostic_log(&self, level: &str, logger: Option<&str>, data: &str) {
+        if matches!(level, "notice" | "info") {
+            tracing::info!(
+                server = %self.server_name, logger, mcp_level = level, "{data}"
+            );
+        } else {
+            // debug and anything unrecognized
+            tracing::debug!(
+                server = %self.server_name, logger, mcp_level = level, "{data}"
+            );
+        }
+    }
+
     /// Route a `notifications/message` (MCP logging) payload through
     /// `tracing` at the mapped level.  The MCP `level` follows syslog
     /// severities; we collapse them onto tracing's five levels.  `logger`
@@ -106,20 +132,10 @@ impl NotificationRouter {
             .map(|d| d.to_string())
             .unwrap_or_default();
         match level {
-            // syslog: emergency/alert/critical/error -> ERROR
-            "emergency" | "alert" | "critical" | "error" => tracing::error!(
-                server = %self.server_name, logger, mcp_level = level, "{data}"
-            ),
-            "warning" => tracing::warn!(
-                server = %self.server_name, logger, mcp_level = level, "{data}"
-            ),
-            "notice" | "info" => tracing::info!(
-                server = %self.server_name, logger, mcp_level = level, "{data}"
-            ),
-            // debug and anything unrecognized
-            _ => tracing::debug!(
-                server = %self.server_name, logger, mcp_level = level, "{data}"
-            ),
+            "emergency" | "alert" | "critical" | "error" | "warning" => {
+                self.emit_alert_log(level, logger, &data);
+            }
+            _ => self.emit_diagnostic_log(level, logger, &data),
         }
     }
 }

@@ -555,6 +555,128 @@ pub struct SubagentSkill {
     system_prompt: String,
 }
 
+struct ResolvedSubagentProvider {
+    provider: LlmProvider,
+    parent_model: String,
+    client: RateLimitedHandle<Box<dyn LlmClient>>,
+}
+
+fn resolve_subagent_provider(
+    cfg: &SubagentAgentConfig,
+    settings: &crate::config::Settings,
+    registry: &crate::controller::ClientRegistry,
+) -> Option<ResolvedSubagentProvider> {
+    if cfg.provider == "default" {
+        return Some(ResolvedSubagentProvider {
+            provider: settings.agent.provider.clone(),
+            parent_model: settings.agent.model.clone(),
+            client: registry.get_default(),
+        });
+    }
+    let Some(pc) = settings.providers.get(&cfg.provider) else {
+        tracing::error!(
+            subagent = cfg.name,
+            provider = cfg.provider,
+            "unknown provider for subagent — skipping"
+        );
+        return None;
+    };
+    match registry.get(&cfg.provider) {
+        Ok(client) => Some(ResolvedSubagentProvider {
+            provider: pc.provider_type.clone(),
+            parent_model: pc.default_model().to_string(),
+            client,
+        }),
+        Err(e) => {
+            tracing::error!(
+                subagent = cfg.name,
+                provider = cfg.provider,
+                error = %e,
+                "failed to create client for subagent — skipping"
+            );
+            None
+        }
+    }
+}
+
+fn build_inner_orchestrator_tools(
+    settings: &crate::config::Settings,
+    sandbox: &Arc<dyn Sandbox>,
+    workspace: &Option<WorkspaceHandle>,
+    parent_tools: &[Arc<dyn Tool>],
+    registry: &crate::controller::ClientRegistry,
+    allowed: impl Fn(&str) -> bool,
+) -> Vec<Arc<dyn Tool>> {
+    // Build inner subagent tools once — shared across all orchestrators.
+    let builtin_configs = builtin_subagent_configs();
+    let mut inner_subagent_tools: Vec<Arc<dyn Tool>> = Vec::new();
+
+    for cfg in &builtin_configs {
+        if settings.cyber.enabled && !allowed(&cfg.name) {
+            continue;
+        }
+        let inherited = filter_tools(parent_tools, &cfg.tools);
+        let inner_tool = SubagentTool::new(
+            cfg.clone(),
+            settings.agent.provider.clone(),
+            settings.agent.model.clone(),
+            registry.get_default(),
+            Arc::clone(sandbox),
+            workspace.clone(),
+            inherited,
+        );
+        inner_subagent_tools.push(Arc::new(inner_tool));
+    }
+
+    // Inner coder shared by all orchestrators (omitted in cyber mode).
+    if !settings.cyber.enabled || allowed("coder") {
+        let inner_coder = CoderTool::new(
+            settings.agent.provider.clone(),
+            settings.agent.model.clone(),
+            registry.get_default(),
+            Arc::clone(sandbox),
+            workspace.clone(),
+            parent_tools,
+        );
+        inner_subagent_tools.push(Arc::new(inner_coder));
+    }
+
+    inner_subagent_tools
+}
+
+fn build_subagent_system_prompt(
+    prompt_lines: &[String],
+    configs: &[SubagentAgentConfig],
+    orch_configs: &[OrchestratorConfig],
+) -> String {
+    if prompt_lines.is_empty() {
+        return String::new();
+    }
+    let mut prompt = format!(
+        "You have access to the following subagents — specialized AI agents \
+         that you can delegate tasks to.  Each subagent may use a different \
+         model and has its own expertise.  Use them when their specialty \
+         matches the task:\n\n{}",
+        prompt_lines.join("\n")
+    );
+
+    // Protocol fragments from config-driven subagents.
+    for cfg in configs {
+        if let Some(ref fragment) = cfg.injects_protocol {
+            prompt.push_str(fragment);
+        }
+    }
+
+    // Protocol fragments from orchestrators.
+    for orch_cfg in orch_configs {
+        if let Some(fragment) = orch_cfg.injects_protocol {
+            prompt.push_str(fragment);
+        }
+    }
+
+    prompt
+}
+
 impl SubagentSkill {
     /// `configs` resolve against `settings.providers`; the sentinel
     /// `"default"` uses the parent's active provider so built-ins work
@@ -585,39 +707,13 @@ impl SubagentSkill {
         let mut prompt_lines: Vec<String> = Vec::new();
 
         for cfg in configs {
-            let (provider, parent_model, client) = if cfg.provider == "default" {
-                (
-                    settings.agent.provider.clone(),
-                    settings.agent.model.clone(),
-                    registry.get_default(),
-                )
-            } else {
-                match settings.providers.get(&cfg.provider) {
-                    Some(pc) => match registry.get(&cfg.provider) {
-                        Ok(handle) => (
-                            pc.provider_type.clone(),
-                            pc.default_model().to_string(),
-                            handle,
-                        ),
-                        Err(e) => {
-                            tracing::error!(
-                                subagent = cfg.name,
-                                provider = cfg.provider,
-                                error = %e,
-                                "failed to create client for subagent — skipping"
-                            );
-                            continue;
-                        }
-                    },
-                    None => {
-                        tracing::error!(
-                            subagent = cfg.name,
-                            provider = cfg.provider,
-                            "unknown provider for subagent — skipping"
-                        );
-                        continue;
-                    }
-                }
+            let Some(ResolvedSubagentProvider {
+                provider,
+                parent_model,
+                client,
+            }) = resolve_subagent_provider(cfg, settings, registry)
+            else {
+                continue;
             };
 
             let inherited = filter_tools_checked(&cfg.name, parent_tools, &cfg.tools);
@@ -681,39 +777,14 @@ impl SubagentSkill {
             .filter(|cfg| allowed(cfg.name))
             .collect();
         if !orch_configs.is_empty() {
-            // Build inner subagent tools once — shared across all orchestrators.
-            let builtin_configs = builtin_subagent_configs();
-            let mut inner_subagent_tools: Vec<Arc<dyn Tool>> = Vec::new();
-
-            for cfg in &builtin_configs {
-                if settings.cyber.enabled && !allowed(&cfg.name) {
-                    continue;
-                }
-                let inherited = filter_tools(parent_tools, &cfg.tools);
-                let inner_tool = SubagentTool::new(
-                    cfg.clone(),
-                    settings.agent.provider.clone(),
-                    settings.agent.model.clone(),
-                    registry.get_default(),
-                    Arc::clone(&sandbox),
-                    workspace.clone(),
-                    inherited,
-                );
-                inner_subagent_tools.push(Arc::new(inner_tool));
-            }
-
-            // Inner coder shared by all orchestrators (omitted in cyber mode).
-            if !settings.cyber.enabled || allowed("coder") {
-                let inner_coder = CoderTool::new(
-                    settings.agent.provider.clone(),
-                    settings.agent.model.clone(),
-                    registry.get_default(),
-                    Arc::clone(&sandbox),
-                    workspace.clone(),
-                    parent_tools,
-                );
-                inner_subagent_tools.push(Arc::new(inner_coder));
-            }
+            let mut inner_subagent_tools = build_inner_orchestrator_tools(
+                settings,
+                &sandbox,
+                &workspace,
+                parent_tools,
+                registry,
+                allowed,
+            );
 
             // Clone inner tools for all but the last orchestrator,
             // then move the vec into the final one to avoid an extra clone.
@@ -745,33 +816,7 @@ impl SubagentSkill {
 
         // Subagents and orchestrators may contribute usage-protocol
         // fragments to the parent's system prompt.
-        let system_prompt = if prompt_lines.is_empty() {
-            String::new()
-        } else {
-            let mut prompt = format!(
-                "You have access to the following subagents — specialized AI agents \
-                 that you can delegate tasks to.  Each subagent may use a different \
-                 model and has its own expertise.  Use them when their specialty \
-                 matches the task:\n\n{}",
-                prompt_lines.join("\n")
-            );
-
-            // Protocol fragments from config-driven subagents.
-            for cfg in configs {
-                if let Some(ref fragment) = cfg.injects_protocol {
-                    prompt.push_str(fragment);
-                }
-            }
-
-            // Protocol fragments from orchestrators.
-            for orch_cfg in &orch_configs {
-                if let Some(fragment) = orch_cfg.injects_protocol {
-                    prompt.push_str(fragment);
-                }
-            }
-
-            prompt
-        };
+        let system_prompt = build_subagent_system_prompt(&prompt_lines, configs, &orch_configs);
 
         Self {
             tools,

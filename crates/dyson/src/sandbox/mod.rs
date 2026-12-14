@@ -442,18 +442,7 @@ fn binary_on_path(name: &str) -> bool {
 // Sandbox factory — build from config + CLI flags.
 // ---------------------------------------------------------------------------
 
-/// Build the sandbox from config, returning an `Arc` for shared ownership.
-///
-/// If `dangerous_no_sandbox` is true (from CLI flag), returns
-/// `DangerousNoSandbox` regardless of config.  Otherwise returns a
-/// `PolicySandbox` that enforces per-tool capability policies.
-///
-/// The `Arc` wrapper enables subagents to share the parent's sandbox without
-/// cloning the entire sandbox tree.
-pub fn create_sandbox(
-    config: &crate::config::SandboxConfig,
-    sandbox_bypass: Option<SandboxBypassGuard>,
-) -> std::sync::Arc<dyn Sandbox> {
+fn warn_ignored_sandbox_config(config: &crate::config::SandboxConfig) {
     if config.disabled.iter().any(|s| s == "os") {
         tracing::warn!(
             "ignoring sandbox.disabled config — sandbox can only be disabled \
@@ -467,48 +456,80 @@ pub fn create_sandbox(
              yet implemented; tool_policies control sandbox behaviour"
         );
     }
+}
 
-    match current_sandbox_backend_status(sandbox_bypass.as_ref()) {
-        SandboxBackendStatus::DangerousDisabled => {
-            tracing::warn!("all sandboxes disabled via --dangerous-no-sandbox");
-            // Unwrap: we just matched DangerousDisabled, which only
-            // fires when sandbox_bypass.is_some().
-            let guard = sandbox_bypass.expect(
-                "DangerousDisabled implies sandbox_bypass.is_some() — checked by status fn",
-            );
-            let sandbox: std::sync::Arc<dyn Sandbox> =
-                std::sync::Arc::new(no_sandbox::DangerousNoSandbox::new(guard));
-            // Cedar only narrows, so it stays on without the OS sandbox:
-            // managed dysons run here (their Kata VM is the sandbox).
-            return match &config.cedar {
-                Some(cedar) => with_cedar(sandbox, cedar),
-                None => sandbox,
-            };
-        }
-        SandboxBackendStatus::Ready => {}
-        SandboxBackendStatus::MissingBackend("bwrap") => {
+fn apply_cedar_if_configured(
+    sandbox: std::sync::Arc<dyn Sandbox>,
+    cedar: Option<&crate::config::CedarConfig>,
+) -> std::sync::Arc<dyn Sandbox> {
+    match cedar {
+        Some(cedar) => with_cedar(sandbox, cedar),
+        None => sandbox,
+    }
+}
+
+fn create_dangerous_no_sandbox(
+    config: &crate::config::SandboxConfig,
+    sandbox_bypass: Option<SandboxBypassGuard>,
+) -> std::sync::Arc<dyn Sandbox> {
+    tracing::warn!("all sandboxes disabled via --dangerous-no-sandbox");
+    // Unwrap: we just matched DangerousDisabled, which only
+    // fires when sandbox_bypass.is_some().
+    let guard = sandbox_bypass
+        .expect("DangerousDisabled implies sandbox_bypass.is_some() — checked by status fn");
+    let sandbox: std::sync::Arc<dyn Sandbox> =
+        std::sync::Arc::new(no_sandbox::DangerousNoSandbox::new(guard));
+    // Cedar only narrows, so it stays on without the OS sandbox:
+    // managed dysons run here (their Kata VM is the sandbox).
+    apply_cedar_if_configured(sandbox, config.cedar.as_ref())
+}
+
+fn exit_for_missing_backend(binary: &str) -> ! {
+    match binary {
+        "bwrap" => {
             tracing::error!(
                 "Linux sandbox requires bubblewrap (bwrap). \
                  Install it with: apt install bubblewrap (or: dnf install bubblewrap). \
                  Refusing to start without OS sandbox — use --dangerous-no-sandbox to override."
             );
-            std::process::exit(1);
         }
-        SandboxBackendStatus::MissingBackend("container") => {
+        "container" => {
             tracing::error!(
                 "macOS sandbox requires the 'container' CLI (Apple Containers). \
                  Install it with: brew install container (or from github.com/apple/container). \
                  Refusing to start without OS sandbox — use --dangerous-no-sandbox to override."
             );
-            std::process::exit(1);
         }
-        SandboxBackendStatus::MissingBackend(binary) => {
+        binary => {
             tracing::error!(
                 binary,
                 "OS sandbox backend is missing; refusing to start without --dangerous-no-sandbox"
             );
-            std::process::exit(1);
         }
+    }
+    std::process::exit(1);
+}
+
+/// Build the sandbox from config, returning an `Arc` for shared ownership.
+///
+/// If `dangerous_no_sandbox` is true (from CLI flag), returns
+/// `DangerousNoSandbox` regardless of config.  Otherwise returns a
+/// `PolicySandbox` that enforces per-tool capability policies.
+///
+/// The `Arc` wrapper enables subagents to share the parent's sandbox without
+/// cloning the entire sandbox tree.
+pub fn create_sandbox(
+    config: &crate::config::SandboxConfig,
+    sandbox_bypass: Option<SandboxBypassGuard>,
+) -> std::sync::Arc<dyn Sandbox> {
+    warn_ignored_sandbox_config(config);
+
+    match current_sandbox_backend_status(sandbox_bypass.as_ref()) {
+        SandboxBackendStatus::DangerousDisabled => {
+            return create_dangerous_no_sandbox(config, sandbox_bypass);
+        }
+        SandboxBackendStatus::Ready => {}
+        SandboxBackendStatus::MissingBackend(binary) => exit_for_missing_backend(binary),
         SandboxBackendStatus::UnsupportedPlatform => {
             tracing::error!(
                 os = std::env::consts::OS,
@@ -528,10 +549,7 @@ pub fn create_sandbox(
     let sandbox: std::sync::Arc<dyn Sandbox> = std::sync::Arc::new(
         policy_sandbox::PolicySandbox::new(&config.tool_policies, &working_dir),
     );
-    match &config.cedar {
-        Some(cedar) => with_cedar(sandbox, cedar),
-        None => sandbox,
-    }
+    apply_cedar_if_configured(sandbox, config.cedar.as_ref())
 }
 
 #[cfg(feature = "cedar")]

@@ -472,6 +472,130 @@ struct StreamParserState {
     thinking_blocks: std::collections::HashSet<usize>,
 }
 
+impl StreamParserState {
+    fn parse_content_block_delta(
+        &mut self,
+        inner: &serde_json::Value,
+        events: &mut Vec<Result<StreamEvent>>,
+    ) {
+        let delta = &inner["delta"];
+        match delta["type"].as_str().unwrap_or("") {
+            "thinking_delta" => {
+                if let Some(text) = delta["thinking"].as_str() {
+                    events.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
+                }
+            }
+            "text_delta" => {
+                if let Some(text) = delta["text"].as_str() {
+                    let idx = inner["index"].as_u64().unwrap_or(0) as usize;
+                    if self.thinking_blocks.contains(&idx) {
+                        events.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
+                    } else {
+                        self.got_stream_deltas = true;
+                        events.push(Ok(StreamEvent::TextDelta(text.to_string())));
+                    }
+                }
+            }
+            "input_json_delta" => {
+                if let Some(partial) = delta["partial_json"].as_str() {
+                    let idx = inner["index"].as_u64().unwrap_or(0) as usize;
+                    if let Some(buf) = self.tool_buffers.get_mut(&idx) {
+                        buf.json.push_str(partial);
+                    }
+                    events.push(Ok(StreamEvent::ToolUseInputDelta(partial.to_string())));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_stream_event(
+        &mut self,
+        inner: &serde_json::Value,
+        events: &mut Vec<Result<StreamEvent>>,
+    ) {
+        let inner_type = inner["type"].as_str().unwrap_or("");
+        match inner_type {
+            "content_block_delta" => self.parse_content_block_delta(inner, events),
+            "content_block_start" => {
+                let block = &inner["content_block"];
+                let block_type = block["type"].as_str().unwrap_or("");
+                let idx = inner["index"].as_u64().unwrap_or(0) as usize;
+
+                if block_type == "tool_use" {
+                    let id = block["id"].as_str().unwrap_or("").to_string();
+                    let name = block["name"].as_str().unwrap_or("").to_string();
+                    self.tool_buffers.insert(
+                        idx,
+                        ToolCallBuffer {
+                            id: id.clone(),
+                            name: name.clone(),
+                            json: String::new(),
+                        },
+                    );
+                    events.push(Ok(StreamEvent::ToolUseStart { id, name }));
+                } else if block_type == "thinking" {
+                    self.thinking_blocks.insert(idx);
+                }
+            }
+            "content_block_stop" => {
+                let idx = inner["index"].as_u64().unwrap_or(0) as usize;
+                if let Some(buf) = self.tool_buffers.remove(&idx) {
+                    events.push(finalize_tool_call(buf));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_result_event(
+        &mut self,
+        json: &serde_json::Value,
+        events: &mut Vec<Result<StreamEvent>>,
+    ) {
+        self.completed = true;
+        if json["is_error"].as_bool() == Some(true) {
+            let error_msg = json["result"].as_str().unwrap_or("unknown error");
+            events.push(Err(DysonError::Llm(format!(
+                "Claude Code error: {error_msg}"
+            ))));
+        } else {
+            let stop_reason = match json["stop_reason"].as_str() {
+                Some("end_turn") => StopReason::EndTurn,
+                Some("tool_use") => StopReason::ToolUse,
+                Some("max_tokens") => StopReason::MaxTokens,
+                _ => StopReason::EndTurn,
+            };
+            events.push(Ok(StreamEvent::MessageComplete {
+                stop_reason,
+                output_tokens: None,
+            }));
+        }
+    }
+
+    fn parse_assistant_event(
+        &mut self,
+        json: &serde_json::Value,
+        events: &mut Vec<Result<StreamEvent>>,
+    ) {
+        if !self.got_stream_deltas
+            && let Some(content) = json["message"]["content"].as_array()
+        {
+            for block in content {
+                if block["type"].as_str() == Some("text")
+                    && let Some(text) = block["text"].as_str()
+                    && !text.is_empty()
+                {
+                    events.push(Ok(StreamEvent::TextDelta(text.to_string())));
+                }
+            }
+        }
+        self.got_stream_deltas = false;
+        self.thinking_blocks.clear();
+        self.tool_buffers.clear();
+    }
+}
+
 impl CliLineParser for StreamParserState {
     fn parse_line(&mut self, line: &str) -> Vec<Result<StreamEvent>> {
         let mut events = Vec::new();
@@ -489,118 +613,9 @@ impl CliLineParser for StreamParserState {
         let event_type = json["type"].as_str().unwrap_or("");
 
         match event_type {
-            "stream_event" => {
-                let inner = &json["event"];
-                let inner_type = inner["type"].as_str().unwrap_or("");
-
-                match inner_type {
-                    "content_block_delta" => {
-                        let delta = &inner["delta"];
-                        match delta["type"].as_str().unwrap_or("") {
-                            "thinking_delta" => {
-                                if let Some(text) = delta["thinking"].as_str() {
-                                    events.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
-                                }
-                            }
-                            "text_delta" => {
-                                if let Some(text) = delta["text"].as_str() {
-                                    let idx = inner["index"].as_u64().unwrap_or(0) as usize;
-                                    if self.thinking_blocks.contains(&idx) {
-                                        events
-                                            .push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
-                                    } else {
-                                        self.got_stream_deltas = true;
-                                        events.push(Ok(StreamEvent::TextDelta(text.to_string())));
-                                    }
-                                }
-                            }
-                            "input_json_delta" => {
-                                if let Some(partial) = delta["partial_json"].as_str() {
-                                    let idx = inner["index"].as_u64().unwrap_or(0) as usize;
-                                    if let Some(buf) = self.tool_buffers.get_mut(&idx) {
-                                        buf.json.push_str(partial);
-                                    }
-                                    events.push(Ok(StreamEvent::ToolUseInputDelta(
-                                        partial.to_string(),
-                                    )));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    "content_block_start" => {
-                        let block = &inner["content_block"];
-                        let block_type = block["type"].as_str().unwrap_or("");
-                        let idx = inner["index"].as_u64().unwrap_or(0) as usize;
-
-                        if block_type == "tool_use" {
-                            let id = block["id"].as_str().unwrap_or("").to_string();
-                            let name = block["name"].as_str().unwrap_or("").to_string();
-                            self.tool_buffers.insert(
-                                idx,
-                                ToolCallBuffer {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    json: String::new(),
-                                },
-                            );
-                            events.push(Ok(StreamEvent::ToolUseStart { id, name }));
-                        } else if block_type == "thinking" {
-                            self.thinking_blocks.insert(idx);
-                        }
-                    }
-
-                    "content_block_stop" => {
-                        let idx = inner["index"].as_u64().unwrap_or(0) as usize;
-                        if let Some(buf) = self.tool_buffers.remove(&idx) {
-                            events.push(finalize_tool_call(buf));
-                        }
-                    }
-
-                    _ => {}
-                }
-            }
-
-            "result" if !self.completed => {
-                self.completed = true;
-                if json["is_error"].as_bool() == Some(true) {
-                    let error_msg = json["result"].as_str().unwrap_or("unknown error");
-                    events.push(Err(DysonError::Llm(format!(
-                        "Claude Code error: {error_msg}"
-                    ))));
-                } else {
-                    let stop_reason = match json["stop_reason"].as_str() {
-                        Some("end_turn") => StopReason::EndTurn,
-                        Some("tool_use") => StopReason::ToolUse,
-                        Some("max_tokens") => StopReason::MaxTokens,
-                        _ => StopReason::EndTurn,
-                    };
-                    events.push(Ok(StreamEvent::MessageComplete {
-                        stop_reason,
-                        output_tokens: None,
-                    }));
-                }
-            }
-
-            "assistant" => {
-                if !self.got_stream_deltas
-                    && let Some(content) = json["message"]["content"].as_array()
-                {
-                    for block in content {
-                        if block["type"].as_str() == Some("text")
-                            && let Some(text) = block["text"].as_str()
-                            && !text.is_empty()
-                        {
-                            events.push(Ok(StreamEvent::TextDelta(text.to_string())));
-                        }
-                    }
-                }
-                self.got_stream_deltas = false;
-                self.thinking_blocks.clear();
-                self.tool_buffers.clear();
-            }
-
+            "stream_event" => self.parse_stream_event(&json["event"], &mut events),
+            "result" if !self.completed => self.parse_result_event(&json, &mut events),
+            "assistant" => self.parse_assistant_event(&json, &mut events),
             _ => {}
         }
 

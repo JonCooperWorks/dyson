@@ -753,6 +753,36 @@ impl Agent {
         self.tool_context.current_chat_id = Some(chat_id.into());
     }
 
+    fn should_fire_dreams(&self, event: &DreamEvent) -> bool {
+        if self.conversation.messages.is_empty() {
+            tracing::debug!(?event, "fire_dreams skipped: no messages");
+            return false;
+        }
+        if self.tool_context.workspace.is_none() {
+            tracing::debug!(?event, "fire_dreams skipped: no workspace");
+            return false;
+        }
+        if !self.dream_handle.would_fire(event) {
+            tracing::debug!(?event, "fire_dreams skipped: no dream matches");
+            return false;
+        }
+        true
+    }
+
+    fn load_feedback_for_dreams(&self) -> Option<Vec<dyson_common::feedback::FeedbackEntry>> {
+        self.feedback_store
+            .as_ref()
+            .zip(self.history_backend.as_ref())
+            .and_then(|(store, backend)| match store.load(&backend.chat_id) {
+                Ok(entries) if !entries.is_empty() => Some(entries),
+                Ok(_) => None,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to load feedback for dreams");
+                    None
+                }
+            })
+    }
+
     /// Send a dream event to the persistent dream thread.
     ///
     /// Pre-checks triggers on the main thread so the expensive message
@@ -760,16 +790,7 @@ impl Agent {
     /// dream will activate.  This avoids cloning the entire conversation
     /// Vec on turns where no dream fires (e.g. turn 3 with EveryNTurns(5)).
     fn fire_dreams(&self, event: DreamEvent) {
-        if self.conversation.messages.is_empty() {
-            tracing::debug!(?event, "fire_dreams skipped: no messages");
-            return;
-        }
-        if self.tool_context.workspace.is_none() {
-            tracing::debug!(?event, "fire_dreams skipped: no workspace");
-            return;
-        }
-        if !self.dream_handle.would_fire(&event) {
-            tracing::debug!(?event, "fire_dreams skipped: no dream matches");
+        if !self.should_fire_dreams(&event) {
             return;
         }
 
@@ -780,19 +801,7 @@ impl Agent {
         );
 
         let messages: Arc<[Message]> = self.conversation.messages.clone().into();
-
-        let feedback_entries = self
-            .feedback_store
-            .as_ref()
-            .zip(self.history_backend.as_ref())
-            .and_then(|(store, backend)| match store.load(&backend.chat_id) {
-                Ok(entries) if !entries.is_empty() => Some(entries),
-                Ok(_) => None,
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to load feedback for dreams");
-                    None
-                }
-            });
+        let feedback_entries = self.load_feedback_for_dreams();
 
         self.dream_handle.fire(dream::DreamRequest {
             event,

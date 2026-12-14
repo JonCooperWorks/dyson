@@ -116,6 +116,152 @@ and that is a fine place to land.\n\
 // Shared mini agent loop — used by MemoryMaintenance and SelfImprovement
 // ---------------------------------------------------------------------------
 
+fn build_mini_loop_executor(
+    ctx: &DreamContext,
+    tool_map: &HashMap<String, Arc<dyn Tool>>,
+) -> Result<super::Agent> {
+    let settings = crate::config::AgentSettings {
+        api_key: "background".into(),
+        ..Default::default()
+    };
+    let mut executor = super::Agent::builder(ctx.client.clone(), ctx.sandbox.clone())
+        .settings(&settings)
+        .build()?;
+    executor.tool_context = ctx.tool_context.clone();
+    executor.config = ctx.config.clone();
+    for tool in tool_map.values() {
+        executor.register_tool(tool.clone());
+    }
+    if let Some((store, chat_id)) = &ctx.history {
+        executor.set_chat_history(store.clone(), chat_id.clone());
+    }
+    Ok(executor)
+}
+
+async fn run_mini_loop_llm_step(
+    ctx: &DreamContext,
+    messages: &[Message],
+    system_prompt: &str,
+    tool_defs: &[ToolDefinition],
+    forwarded_tools: &HashMap<String, Arc<dyn Tool>>,
+    dream_label: &str,
+) -> Result<Option<(Message, Vec<stream_handler::ToolCall>)>> {
+    let client = match ctx.client.access() {
+        Ok(guard) => guard,
+        Err(e) => {
+            tracing::info!(error = %e, "{dream_label}: rate limited, stopping early");
+            return Ok(None);
+        }
+    };
+
+    let mut config = ctx.config.clone();
+    let estimate = messages.iter().map(Message::estimate_tokens).sum::<usize>()
+        + dyson_core::message::estimate_text_tokens(system_prompt)
+        + tool_defs
+            .iter()
+            .map(|t| dyson_core::message::estimate_json_tokens(&t.input_schema))
+            .sum::<usize>();
+    let (reservation, cap) = super::task::budget::Reservation::reserve(
+        ctx.tool_context.harness.budget.clone(),
+        &config.model,
+        estimate as u64,
+        config.max_tokens,
+    )?;
+    config.max_tokens = cap;
+    ctx.tool_context.harness.checkpoint()?;
+    let deadline = ctx
+        .tool_context
+        .harness
+        .budget
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remaining_time()?;
+    let completion = async {
+        let response = super::task::budget::ACTIVE
+            .scope(
+                ctx.tool_context.harness.clone(),
+                client.stream(
+                    messages,
+                    system_prompt,
+                    "",
+                    tool_defs,
+                    forwarded_tools,
+                    &config,
+                ),
+            )
+            .await?;
+        let observed_input = response.input_tokens;
+        let mut silent = SilentOutput;
+        let (message, calls, tokens, _) =
+            stream_handler::process_stream(response.stream, &mut silent).await?;
+        Ok::<_, dyson_core::error::DysonError>((observed_input, message, calls, tokens))
+    };
+    let result = tokio::select! {
+        result = tokio::time::timeout(deadline, completion) => result.map_err(|_| dyson_core::error::DysonError::Llm("background task deadline exceeded".into()))?,
+        _ = ctx.tool_context.cancellation.cancelled() => return Ok(None),
+    };
+    let (observed_input, assistant_msg, tool_calls, tokens) = match result {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::warn!(error = %e, "{dream_label} LLM call failed");
+            return Ok(None);
+        }
+    };
+
+    reservation.settle(observed_input, tokens);
+    ctx.tool_context.harness.checkpoint()?;
+    Ok(Some((assistant_msg, tool_calls)))
+}
+
+struct MiniLoopState {
+    executor: super::Agent,
+    messages: Vec<Message>,
+    actions_taken: usize,
+    artifacts: Vec<String>,
+}
+
+async fn execute_mini_loop_tool_call(
+    ctx: &DreamContext,
+    tool_map: &HashMap<String, Arc<dyn Tool>>,
+    call: &stream_handler::ToolCall,
+    dream_label: &str,
+    state: &mut MiniLoopState,
+) -> Result<()> {
+    let tool = match tool_map.get(&call.name) {
+        Some(t) => Arc::clone(t),
+        None => {
+            tracing::warn!(tool = call.name.as_str(), "{dream_label}: unknown tool");
+            state.messages.push(Message::tool_result(
+                &call.id,
+                &format!("unknown tool '{}'", call.name),
+                true,
+            ));
+            return Ok(());
+        }
+    };
+
+    let _ = tool;
+    snapshot_learning_workspace(&ctx.tool_context).await?;
+    let result = state
+        .executor
+        .execute_tool_direct(&call.name, call.input.clone())
+        .await;
+    let tool_result_msg = match result {
+        Ok(ref output) => {
+            state.actions_taken += usize::from(!output.is_error);
+            tracing::info!(tool = call.name.as_str(), "{dream_label}: tool ok");
+            Message::tool_result(&call.id, &output.content, output.is_error)
+        }
+        Err(ref e) => {
+            tracing::warn!(tool = call.name.as_str(), error = %e, "{dream_label}: tool failed");
+            Message::tool_result(&call.id, &e.to_string(), true)
+        }
+    };
+    state.artifacts.push(call.name.clone());
+    state.messages.push(tool_result_msg);
+    Ok(())
+}
+
 /// Run a mini agent loop: LLM calls tools in a loop until it stops or hits
 /// `max_iterations`.  Returns `(actions_taken, per-tool artifacts)`.
 pub(super) async fn run_mini_loop(
@@ -143,136 +289,42 @@ pub(super) async fn run_mini_loop(
 
     // CLI providers call these outside the executor; keep them gated.
     let forwarded_tools = crate::sandbox::gate_tools(&tool_map, &ctx.sandbox);
-
-    let settings = crate::config::AgentSettings {
-        api_key: "background".into(),
-        ..Default::default()
+    let mut state = MiniLoopState {
+        executor: build_mini_loop_executor(ctx, &tool_map)?,
+        messages: vec![Message::user(initial_message)],
+        actions_taken: 0,
+        artifacts: Vec::new(),
     };
-    let mut executor = super::Agent::builder(ctx.client.clone(), ctx.sandbox.clone())
-        .settings(&settings)
-        .build()?;
-    executor.tool_context = ctx.tool_context.clone();
-    executor.config = ctx.config.clone();
-    for tool in tool_map.values() {
-        executor.register_tool(tool.clone());
-    }
-    if let Some((store, chat_id)) = &ctx.history {
-        executor.set_chat_history(store.clone(), chat_id.clone());
-    }
-    let mut messages = vec![Message::user(initial_message)];
-    let mut actions_taken = 0usize;
-    let mut artifacts = Vec::new();
 
     for _iteration in 0..max_iterations {
         if ctx.tool_context.cancellation.is_cancelled() {
             break;
         }
-        let client = match ctx.client.access() {
-            Ok(guard) => guard,
-            Err(e) => {
-                tracing::info!(error = %e, "{dream_label}: rate limited, stopping early");
-                break;
-            }
+        let Some((assistant_msg, tool_calls)) = run_mini_loop_llm_step(
+            ctx,
+            &state.messages,
+            system_prompt,
+            &tool_defs,
+            &forwarded_tools,
+            dream_label,
+        )
+        .await?
+        else {
+            break;
         };
 
-        let mut config = ctx.config.clone();
-        let estimate = messages.iter().map(Message::estimate_tokens).sum::<usize>()
-            + dyson_core::message::estimate_text_tokens(system_prompt)
-            + tool_defs
-                .iter()
-                .map(|t| dyson_core::message::estimate_json_tokens(&t.input_schema))
-                .sum::<usize>();
-        let (reservation, cap) = super::task::budget::Reservation::reserve(
-            ctx.tool_context.harness.budget.clone(),
-            &config.model,
-            estimate as u64,
-            config.max_tokens,
-        )?;
-        config.max_tokens = cap;
-        ctx.tool_context.harness.checkpoint()?;
-        let deadline = ctx
-            .tool_context
-            .harness
-            .budget
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remaining_time()?;
-        let completion = async {
-            let response = super::task::budget::ACTIVE
-                .scope(
-                    ctx.tool_context.harness.clone(),
-                    client.stream(
-                        &messages,
-                        system_prompt,
-                        "",
-                        &tool_defs,
-                        &forwarded_tools,
-                        &config,
-                    ),
-                )
-                .await?;
-            let observed_input = response.input_tokens;
-            let mut silent = SilentOutput;
-            let (message, calls, tokens, _) =
-                stream_handler::process_stream(response.stream, &mut silent).await?;
-            Ok::<_, dyson_core::error::DysonError>((observed_input, message, calls, tokens))
-        };
-        let result = tokio::select! {
-            result = tokio::time::timeout(deadline, completion) => result.map_err(|_| dyson_core::error::DysonError::Llm("background task deadline exceeded".into()))?,
-            _ = ctx.tool_context.cancellation.cancelled() => break,
-        };
-        let (observed_input, assistant_msg, tool_calls, tokens) = match result {
-            Ok(value) => value,
-            Err(e) => {
-                tracing::warn!(error = %e, "{dream_label} LLM call failed");
-                break;
-            }
-        };
-
-        reservation.settle(observed_input, tokens);
-        ctx.tool_context.harness.checkpoint()?;
-        messages.push(assistant_msg);
+        state.messages.push(assistant_msg);
 
         if tool_calls.is_empty() {
             break;
         }
 
         for call in &tool_calls {
-            let tool = match tool_map.get(&call.name) {
-                Some(t) => Arc::clone(t),
-                None => {
-                    tracing::warn!(tool = call.name.as_str(), "{dream_label}: unknown tool");
-                    messages.push(Message::tool_result(
-                        &call.id,
-                        &format!("unknown tool '{}'", call.name),
-                        true,
-                    ));
-                    continue;
-                }
-            };
-
-            let _ = tool;
-            snapshot_learning_workspace(&ctx.tool_context).await?;
-            let result = executor
-                .execute_tool_direct(&call.name, call.input.clone())
-                .await;
-            let tool_result_msg = match result {
-                Ok(ref output) => {
-                    actions_taken += usize::from(!output.is_error);
-                    tracing::info!(tool = call.name.as_str(), "{dream_label}: tool ok");
-                    Message::tool_result(&call.id, &output.content, output.is_error)
-                }
-                Err(ref e) => {
-                    tracing::warn!(tool = call.name.as_str(), error = %e, "{dream_label}: tool failed");
-                    Message::tool_result(&call.id, &e.to_string(), true)
-                }
-            };
-            artifacts.push(call.name.clone());
-            messages.push(tool_result_msg);
+            execute_mini_loop_tool_call(ctx, &tool_map, call, dream_label, &mut state).await?;
         }
     }
 
-    Ok((actions_taken, artifacts))
+    Ok((state.actions_taken, state.artifacts))
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +610,52 @@ impl Dream for MemoryMaintenanceDream {
 // Learning synthesis — testable workhorse for LearningSynthesisDream
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+fn collect_assistant_text(message: &Message) -> String {
+    let mut out = String::new();
+    for block in &message.content {
+        if let ContentBlock::Text { text } = block {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+async fn save_synthesized_memory(
+    workspace: &crate::workspace::WorkspaceHandle,
+    current_memory: &str,
+    new_memory: &str,
+) -> Result<()> {
+    let trimmed = new_memory.trim();
+    if trimmed.is_empty() {
+        tracing::info!("learning synthesis produced empty output — skipping write");
+        return Ok(());
+    }
+
+    // Skip the write if content hasn't changed.
+    if current_memory.trim() == trimmed {
+        tracing::info!("learning synthesis produced no changes — skipping write");
+        return Ok(());
+    }
+
+    {
+        let mut ws = workspace.write().await;
+        ws.set("MEMORY.md", trimmed);
+        ws.save()?;
+    }
+
+    tracing::info!(
+        new_len = new_memory.len(),
+        "MEMORY.md updated by learning synthesis"
+    );
+
+    Ok(())
+}
+
 /// Summarise a conversation and merge the result into the workspace's
 /// MEMORY.md.  Separated from the Dream impl so it can be tested with
 /// a mock LLM client.
@@ -618,40 +716,8 @@ pub(super) async fn synthesize_to_workspace(
     let (assistant_msg, _, _, _stop_reason) =
         stream_handler::process_stream(response.stream, &mut silent).await?;
 
-    let mut new_memory = String::new();
-    for block in &assistant_msg.content {
-        if let ContentBlock::Text { text } = block {
-            if !new_memory.is_empty() {
-                new_memory.push('\n');
-            }
-            new_memory.push_str(text);
-        }
-    }
-
-    let trimmed = new_memory.trim();
-    if trimmed.is_empty() {
-        tracing::info!("learning synthesis produced empty output — skipping write");
-        return Ok(());
-    }
-
-    // Skip the write if content hasn't changed.
-    if current_memory.trim() == trimmed {
-        tracing::info!("learning synthesis produced no changes — skipping write");
-        return Ok(());
-    }
-
-    {
-        let mut ws = workspace.write().await;
-        ws.set("MEMORY.md", trimmed);
-        ws.save()?;
-    }
-
-    tracing::info!(
-        new_len = new_memory.len(),
-        "MEMORY.md updated by learning synthesis"
-    );
-
-    Ok(())
+    let new_memory = collect_assistant_text(&assistant_msg);
+    save_synthesized_memory(workspace, &current_memory, &new_memory).await
 }
 
 // ---------------------------------------------------------------------------

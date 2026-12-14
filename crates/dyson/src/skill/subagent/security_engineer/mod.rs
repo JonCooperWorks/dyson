@@ -644,11 +644,11 @@ async fn run_harness_stage(
     }
 }
 
-async fn run_security_harness_inner(
+async fn init_or_resume_checkpoint(
     rt: &SecurityHarnessRuntime,
+    store: &CheckpointStore,
     started_epoch: u64,
-) -> Result<ToolOutput> {
-    let store = CheckpointStore::new(rt.workspace.clone(), rt.parent_working_dir.clone());
+) -> std::result::Result<(SecurityCheckpoint, bool), Box<ToolOutput>> {
     let target_path = rt
         .scoped_dir
         .as_deref()
@@ -667,33 +667,175 @@ async fn run_security_harness_inner(
 
     let resumed = should_resume(&rt.parsed);
     let mut checkpoint = if resumed {
-        match load_checkpoint_for_resume(&store, rt.parsed.run_id.as_deref(), &target.repo_path)
+        match load_checkpoint_for_resume(store, rt.parsed.run_id.as_deref(), &target.repo_path)
             .await
         {
             Ok(cp) => cp,
-            Err(e) => return Ok(ToolOutput::error(e)),
+            Err(e) => return Err(Box::new(ToolOutput::error(e))),
         }
     } else {
         SecurityCheckpoint::new(make_run_id(), target, scope, model, started_epoch)
     };
 
     if checkpoint.schema_version != SECURITY_HARNESS_SCHEMA_VERSION {
-        return Ok(ToolOutput::error(format!(
+        return Err(Box::new(ToolOutput::error(format!(
             "checkpoint {} uses unsupported schema_version {}; expected {}",
             checkpoint.run_id, checkpoint.schema_version, SECURITY_HARNESS_SCHEMA_VERSION
-        )));
+        ))));
     }
     if checkpoint.completed {
-        return Ok(ToolOutput::error(format!(
+        return Err(Box::new(ToolOutput::error(format!(
             "checkpoint {} is already complete",
             checkpoint.run_id
-        )));
+        ))));
     }
 
     checkpoint.updated_at = unix_seconds(std::time::SystemTime::now());
     if let Err(e) = store.save(&checkpoint).await {
-        return Ok(ToolOutput::error(e));
+        return Err(Box::new(ToolOutput::error(e)));
     }
+
+    Ok((checkpoint, resumed))
+}
+
+async fn handle_stage_failure(
+    stage: SecurityHarnessStage,
+    error: String,
+    rt: &SecurityHarnessRuntime,
+    store: &CheckpointStore,
+    checkpoint: &mut SecurityCheckpoint,
+    mut out: ToolOutput,
+) -> ToolOutput {
+    checkpoint.report_validation_state = ReportValidationState {
+        status: "failed".into(),
+        errors: vec![error.clone()],
+    };
+    checkpoint.updated_at = unix_seconds(std::time::SystemTime::now());
+    let _ = store.save(checkpoint).await;
+    // Emit a final CheckpointEvent carrying the per-stage failure
+    // message so the frontend's SecurityHarnessPanel can render an
+    // "errored at <stage>" badge + error banner.  Before this push,
+    // the failure was only visible on the outer tool chip's
+    // is_error flag — the panel itself had no signal to read.
+    emit_checkpoint(
+        &mut out,
+        rt.events.as_ref(),
+        CheckpointEvent {
+            message: format!("security_engineer: {stage} failed: {error}"),
+            progress: progress_for(stage),
+        },
+    );
+    let mut err_out = ToolOutput::error(format!(
+        "security_engineer {stage} failed: {error}. checkpoint={}",
+        checkpoint.run_id
+    ));
+    // Carry the accumulated stream + child metadata onto the
+    // error output so the frontend sees the same history it
+    // would have seen for a successful return.
+    err_out.checkpoints = out.checkpoints;
+    err_out.artefacts = out.artefacts;
+    err_out.metadata = out.metadata;
+    bake_panel_state_snapshot(&mut err_out, checkpoint, Some((stage, error.as_str())));
+    err_out
+}
+
+async fn finalize_security_report(
+    rt: &SecurityHarnessRuntime,
+    checkpoint: &mut SecurityCheckpoint,
+    started_epoch: u64,
+    mut out: ToolOutput,
+) -> ToolOutput {
+    let report = checkpoint
+        .report_draft
+        .clone()
+        .unwrap_or_else(|| report_from_checkpoint(checkpoint));
+    // Reconcile this run's confirmed findings against the durable cross-run
+    // ledger BEFORE rendering, so the report can mark each finding new/recurring
+    // with a stable key. Best-effort: a ledger failure never blocks the report.
+    upsert_findings_ledger(rt, &report, checkpoint).await;
+    // Persist the structured report document (findings decorated with their
+    // ledger keys). Must happen here: `ledger_summary` lives only on the
+    // in-memory checkpoint — the last checkpoint save above predates it.
+    // Best-effort, like the ledger: a write failure never blocks the report.
+    let report_doc = self::report::report_document(&report, checkpoint);
+    if let Err(e) = self::report::save_report_document(
+        rt.workspace.as_ref(),
+        &rt.parent_working_dir,
+        &checkpoint.run_id,
+        &report_doc,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "failed to persist report document; report still produced");
+    }
+    let elapsed = checkpoint.updated_at.saturating_sub(started_epoch);
+    out.content = render_report_markdown(&report, checkpoint);
+    emit_checkpoint(
+        &mut out,
+        rt.events.as_ref(),
+        CheckpointEvent {
+            message: format!(
+                "security_engineer: completed {} in {}s",
+                checkpoint.run_id, elapsed
+            ),
+            progress: Some(1.0),
+        },
+    );
+
+    if let Some(kind) = rt.emit_artefact {
+        let title = format!(
+            "Security harness: {}",
+            target_name_for(&report.target.repo_path)
+        );
+        let findings_rollup = self::types::SeverityRollup::from_findings(&report.findings);
+        let metadata = serde_json::json!({
+            "run_id": checkpoint.run_id,
+            "harness_version": SECURITY_HARNESS_VERSION,
+            "schema_version": SECURITY_HARNESS_SCHEMA_VERSION,
+            "target_path": report.target.repo_path,
+            "provider": provider_label(&rt.provider),
+            "model": rt.model,
+            // Per-stage overrides (empty when every stage ran the run model).
+            // Lets the artefact reader see e.g. validate judged on a different
+            // model than hunt without parsing the stage-history table.
+            "stage_models": serde_json::to_value(&rt.stage_models).unwrap_or_default(),
+            "checkpoint_path": checkpoint.checkpoint_path(),
+            "stage_count": checkpoint.stage_history.len(),
+            // Pointer + rollup only: this metadata is echoed on every
+            // artefact-list response and SSE event, so the findings
+            // themselves stay in the report document.
+            "report_path": self::report::report_document_path(&checkpoint.run_id),
+            "findings_rollup": {
+                "critical": findings_rollup.critical,
+                "high": findings_rollup.high,
+                "medium": findings_rollup.medium,
+                "low": findings_rollup.low,
+                "new": checkpoint.ledger_summary.new_findings,
+                "recurring": checkpoint.ledger_summary.recurring_findings,
+            },
+        });
+        out.artefacts
+            .push(Artefact::markdown(kind, title, out.content.clone()).with_metadata(metadata));
+    }
+
+    // Bake AFTER the artefact captures `out.content` so the persisted
+    // markdown artefact stays clean — only the live tool body carries
+    // the snapshot comment.
+    bake_panel_state_snapshot(&mut out, checkpoint, None);
+
+    out
+}
+
+async fn run_security_harness_inner(
+    rt: &SecurityHarnessRuntime,
+    started_epoch: u64,
+) -> Result<ToolOutput> {
+    let store = CheckpointStore::new(rt.workspace.clone(), rt.parent_working_dir.clone());
+    let (mut checkpoint, resumed) = match init_or_resume_checkpoint(rt, &store, started_epoch).await
+    {
+        Ok(loaded) => loaded,
+        Err(err_out) => return Ok(*err_out),
+    };
 
     let mut out = ToolOutput::success(String::new());
     emit_checkpoint(
@@ -746,37 +888,7 @@ async fn run_security_harness_inner(
             }
             Ok(None) => {}
             Err(e) => {
-                checkpoint.report_validation_state = ReportValidationState {
-                    status: "failed".into(),
-                    errors: vec![e.clone()],
-                };
-                checkpoint.updated_at = unix_seconds(std::time::SystemTime::now());
-                let _ = store.save(&checkpoint).await;
-                // Emit a final CheckpointEvent carrying the per-stage failure
-                // message so the frontend's SecurityHarnessPanel can render an
-                // "errored at <stage>" badge + error banner.  Before this push,
-                // the failure was only visible on the outer tool chip's
-                // is_error flag — the panel itself had no signal to read.
-                emit_checkpoint(
-                    &mut out,
-                    rt.events.as_ref(),
-                    CheckpointEvent {
-                        message: format!("security_engineer: {stage} failed: {e}"),
-                        progress: progress_for(*stage),
-                    },
-                );
-                let mut err_out = ToolOutput::error(format!(
-                    "security_engineer {stage} failed: {e}. checkpoint={}",
-                    checkpoint.run_id
-                ));
-                // Carry the accumulated stream + child metadata onto the
-                // error output so the frontend sees the same history it
-                // would have seen for a successful return.
-                err_out.checkpoints = out.checkpoints;
-                err_out.artefacts = out.artefacts;
-                err_out.metadata = out.metadata;
-                bake_panel_state_snapshot(&mut err_out, &checkpoint, Some((*stage, e.as_str())));
-                return Ok(err_out);
+                return Ok(handle_stage_failure(*stage, e, rt, &store, &mut checkpoint, out).await);
             }
         }
 
@@ -837,85 +949,7 @@ async fn run_security_harness_inner(
         },
     );
 
-    let report = checkpoint
-        .report_draft
-        .clone()
-        .unwrap_or_else(|| report_from_checkpoint(&checkpoint));
-    // Reconcile this run's confirmed findings against the durable cross-run
-    // ledger BEFORE rendering, so the report can mark each finding new/recurring
-    // with a stable key. Best-effort: a ledger failure never blocks the report.
-    upsert_findings_ledger(rt, &report, &mut checkpoint).await;
-    // Persist the structured report document (findings decorated with their
-    // ledger keys). Must happen here: `ledger_summary` lives only on the
-    // in-memory checkpoint — the last checkpoint save above predates it.
-    // Best-effort, like the ledger: a write failure never blocks the report.
-    let report_doc = self::report::report_document(&report, &checkpoint);
-    if let Err(e) = self::report::save_report_document(
-        rt.workspace.as_ref(),
-        &rt.parent_working_dir,
-        &checkpoint.run_id,
-        &report_doc,
-    )
-    .await
-    {
-        tracing::warn!(error = %e, "failed to persist report document; report still produced");
-    }
-    let elapsed = checkpoint.updated_at.saturating_sub(started_epoch);
-    out.content = render_report_markdown(&report, &checkpoint);
-    emit_checkpoint(
-        &mut out,
-        rt.events.as_ref(),
-        CheckpointEvent {
-            message: format!(
-                "security_engineer: completed {} in {}s",
-                checkpoint.run_id, elapsed
-            ),
-            progress: Some(1.0),
-        },
-    );
-
-    if let Some(kind) = rt.emit_artefact {
-        let title = format!(
-            "Security harness: {}",
-            target_name_for(&report.target.repo_path)
-        );
-        let findings_rollup = self::types::SeverityRollup::from_findings(&report.findings);
-        let metadata = serde_json::json!({
-            "run_id": checkpoint.run_id,
-            "harness_version": SECURITY_HARNESS_VERSION,
-            "schema_version": SECURITY_HARNESS_SCHEMA_VERSION,
-            "target_path": report.target.repo_path,
-            "provider": provider_label(&rt.provider),
-            "model": rt.model,
-            // Per-stage overrides (empty when every stage ran the run model).
-            // Lets the artefact reader see e.g. validate judged on a different
-            // model than hunt without parsing the stage-history table.
-            "stage_models": serde_json::to_value(&rt.stage_models).unwrap_or_default(),
-            "checkpoint_path": checkpoint.checkpoint_path(),
-            "stage_count": checkpoint.stage_history.len(),
-            // Pointer + rollup only: this metadata is echoed on every
-            // artefact-list response and SSE event, so the findings
-            // themselves stay in the report document.
-            "report_path": self::report::report_document_path(&checkpoint.run_id),
-            "findings_rollup": {
-                "critical": findings_rollup.critical,
-                "high": findings_rollup.high,
-                "medium": findings_rollup.medium,
-                "low": findings_rollup.low,
-                "new": checkpoint.ledger_summary.new_findings,
-                "recurring": checkpoint.ledger_summary.recurring_findings,
-            },
-        });
-        out.artefacts
-            .push(Artefact::markdown(kind, title, out.content.clone()).with_metadata(metadata));
-    }
-
-    // Bake AFTER the artefact captures `out.content` so the persisted
-    // markdown artefact stays clean — only the live tool body carries
-    // the snapshot comment.
-    bake_panel_state_snapshot(&mut out, &checkpoint, None);
-
-    Ok(out)
+    Ok(finalize_security_report(rt, &mut checkpoint, started_epoch, out).await)
 }
 
 #[cfg(test)]

@@ -269,6 +269,253 @@ async fn reload_patched_config(
     }
 }
 
+fn validate_configure_body(body: &ConfigureBody, boot_cyber: bool) -> Result<(), Box<Resp>> {
+    if let Some(requested_cyber) = body.cyber
+        && requested_cyber != boot_cyber
+    {
+        return Err(Box::new(bad_request(if boot_cyber {
+            "cyber mode mismatch: instance booted with SWARM_CYBER=1 but configure sent cyber=false"
+        } else {
+            "cyber mode mismatch: instance did not boot with SWARM_CYBER=1 but configure sent cyber=true"
+        })));
+    }
+    if boot_cyber
+        && let Some(provider) = body.active_provider.as_deref().map(str::trim)
+        && !provider.is_empty()
+        && provider != "openrouter"
+    {
+        return Err(Box::new(super::super::responses::json_error(
+            hyper::StatusCode::FORBIDDEN,
+            "switching to a non-Swarm provider is disabled in cyber mode",
+        )));
+    }
+    if boot_cyber
+        && let Some(provider) = body.provider_name.as_deref().map(str::trim)
+        && !provider.is_empty()
+        && provider != "openrouter"
+    {
+        return Err(Box::new(super::super::responses::json_error(
+            hyper::StatusCode::FORBIDDEN,
+            "configuring a non-Swarm provider is disabled in cyber mode",
+        )));
+    }
+    if body
+        .task
+        .as_deref()
+        .is_some_and(looks_like_full_identity_doc)
+    {
+        return Err(Box::new(bad_request(
+            "task must be mission text; use identity_doc for full IDENTITY.md",
+        )));
+    }
+    let provider_fields_sent = !body.models.is_empty()
+        || body
+            .proxy_token
+            .as_ref()
+            .is_some_and(|t| has_text(Some(t.as_str())))
+        || has_text(body.proxy_base.as_deref());
+    if provider_fields_sent && !has_text(body.provider_name.as_deref()) {
+        return Err(Box::new(bad_request(
+            "provider_name is required with models, proxy_token or proxy_base",
+        )));
+    }
+    Ok(())
+}
+
+fn parse_active_selection(body: &ConfigureBody) -> Result<Option<(&str, &str)>, Box<Resp>> {
+    match (
+        body.active_provider.as_deref().map(str::trim),
+        body.active_model.as_deref().map(str::trim),
+    ) {
+        (None, None) => Ok(None),
+        (Some(provider), Some(model)) if !provider.is_empty() && !model.is_empty() => {
+            Ok(Some((provider, model)))
+        }
+        _ => Err(Box::new(bad_request(
+            "active_provider and active_model must be supplied together",
+        ))),
+    }
+}
+
+fn filter_mcp_servers(
+    servers: Option<&serde_json::Map<String, Value>>,
+    boot_cyber: bool,
+) -> Option<serde_json::Map<String, Value>> {
+    servers.map(|servers| {
+        if boot_cyber {
+            servers
+                .iter()
+                .filter(|(_, spec)| {
+                    spec.as_object().is_some_and(|obj| {
+                        obj.get("command").is_none()
+                            && obj.get("url").and_then(Value::as_str).is_some_and(|u| {
+                                u.starts_with("http://") || u.starts_with("https://")
+                            })
+                    })
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        } else {
+            servers.clone()
+        }
+    })
+}
+
+fn apply_swarm_runtime_patch(body: &ConfigureBody) -> (bool, bool) {
+    let swarm_patch = swarm_runtime_patch(
+        body.proxy_base.as_deref(),
+        body.proxy_token
+            .as_ref()
+            .map(dyson_common::tokens::ProxyToken::as_str),
+        body.instance_id.as_deref(),
+    );
+    let applied = swarm_patch.is_some();
+    let changed = match &swarm_patch {
+        Some(SwarmRuntimePatch::Set {
+            proxy_url,
+            proxy_token,
+            instance_id,
+        }) => {
+            crate::swarm_cost::set_runtime_config_from_parts(proxy_url, proxy_token);
+            let _ = instance_id;
+            true
+        }
+        Some(SwarmRuntimePatch::Clear) => {
+            crate::swarm_cost::set_runtime_config(None);
+            true
+        }
+        _ => false,
+    };
+    (applied, changed)
+}
+
+fn apply_ingest_patch(state: &HttpState, body: &ConfigureBody) -> (bool, bool) {
+    let ingest_patch = runtime_patch(
+        body.ingest_url.as_deref(),
+        body.ingest_token
+            .as_ref()
+            .map(dyson_common::tokens::IngestToken::as_str),
+    );
+    let applied = ingest_patch.is_some();
+    let changed = match &ingest_patch {
+        Some(RuntimePatch::Set { url, token }) => {
+            let cfg = super::super::state::IngestConfig {
+                url: url.to_string(),
+                token: token.to_string(),
+            };
+            if let Ok(mut g) = state.ingest.lock() {
+                *g = Some(cfg);
+            }
+            true
+        }
+        Some(RuntimePatch::Clear) => {
+            if let Ok(mut g) = state.ingest.lock() {
+                *g = None;
+            }
+            true
+        }
+        _ => false,
+    };
+    (applied, changed)
+}
+
+fn apply_state_sync_patch(body: &ConfigureBody) -> (bool, bool) {
+    let state_sync_patch = runtime_patch(
+        body.state_sync_url.as_deref(),
+        body.state_sync_token
+            .as_ref()
+            .map(dyson_common::tokens::StateSyncToken::as_str),
+    );
+    let applied = state_sync_patch.is_some();
+    let changed = match &state_sync_patch {
+        Some(RuntimePatch::Set { url, token }) => {
+            crate::swarm_state_sync::set_config(Some(crate::swarm_state_sync::StateSyncConfig {
+                url: url.to_string(),
+                token: token.to_string(),
+            }));
+            true
+        }
+        Some(RuntimePatch::Clear) => {
+            crate::swarm_state_sync::set_config(None);
+            true
+        }
+        _ => false,
+    };
+    (applied, changed)
+}
+
+fn refresh_cyber_mcp_servers(state: &HttpState, cyber: &crate::cyber::CyberRuntime) {
+    // Upstream changed: re-project any already-configured HTTP MCP servers.
+    let mut existing = serde_json::Map::new();
+    for skill in &state.settings_snapshot().skills {
+        if let crate::config::SkillConfig::Mcp(mcp) = skill
+            && let crate::config::McpTransportConfig::Http { url, headers, .. } = &mcp.transport
+        {
+            let hdrs: serde_json::Map<String, Value> = headers
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            existing.insert(
+                mcp.name.clone(),
+                serde_json::json!({ "url": url, "headers": hdrs }),
+            );
+        }
+    }
+    if !existing.is_empty()
+        && let Err(error) = cyber.update_mcp_servers(&existing)
+    {
+        tracing::warn!(%error, "cyber: failed to refresh mcp-servers.json on proxy_base change");
+    }
+}
+
+async fn sync_cyber_after_configure(
+    state: &HttpState,
+    snapshot: &Settings,
+    body: &ConfigureBody,
+    filtered_mcp_servers: Option<&serde_json::Map<String, Value>>,
+) {
+    if !state.boot_cyber {
+        return;
+    }
+    let workspace = crate::util::resolve_tilde(snapshot.workspace.connection_string.expose());
+    crate::swarm_state_sync::note_cyber_configure(
+        &workspace,
+        body.state_restore.as_deref(),
+        body.instance_id.as_deref(),
+    );
+    let Some(cyber) = &state.cyber else {
+        return;
+    };
+    if body.proxy_base.is_some() || body.proxy_token.is_some() || body.instance_id.is_some() {
+        let effective_token = body
+            .proxy_token
+            .as_ref()
+            .map(|t| t.as_str().to_owned())
+            .or_else(|| {
+                let snap = state.settings_snapshot();
+                snap.providers
+                    .get("openrouter")
+                    .map(|p| p.api_key.expose().to_owned())
+                    .filter(|k| k != crate::controller::WARMUP_PLACEHOLDER)
+            });
+        if let Err(error) = cyber.update_launcher_env(
+            body.proxy_base.as_deref(),
+            effective_token.as_deref(),
+            body.instance_id.as_deref(),
+        ) {
+            tracing::warn!(%error, "cyber: failed to update launcher.env on configure");
+        }
+    }
+    if let Some(servers) = filtered_mcp_servers {
+        if let Err(error) = cyber.update_mcp_servers(servers) {
+            tracing::warn!(%error, "cyber: failed to update mcp-servers.json on configure");
+        }
+    } else if body.proxy_base.is_some() {
+        refresh_cyber_mcp_servers(state, cyber);
+    }
+    cyber.ledger.sync_mirror_now().await;
+}
+
 pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState) -> Resp {
     // Pull the configure secret BEFORE consuming the body — the
     // header check runs first so an unauthenticated caller can't
@@ -281,50 +528,8 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
         Ok(b) => b,
         Err(e) => return bad_request(&e),
     };
-    if let Some(requested_cyber) = body.cyber
-        && requested_cyber != state.boot_cyber
-    {
-        return bad_request(if state.boot_cyber {
-            "cyber mode mismatch: instance booted with SWARM_CYBER=1 but configure sent cyber=false"
-        } else {
-            "cyber mode mismatch: instance did not boot with SWARM_CYBER=1 but configure sent cyber=true"
-        });
-    }
-    if state.boot_cyber
-        && let Some(provider) = body.active_provider.as_deref().map(str::trim)
-        && !provider.is_empty()
-        && provider != "openrouter"
-    {
-        return super::super::responses::json_error(
-            hyper::StatusCode::FORBIDDEN,
-            "switching to a non-Swarm provider is disabled in cyber mode",
-        );
-    }
-    if state.boot_cyber
-        && let Some(provider) = body.provider_name.as_deref().map(str::trim)
-        && !provider.is_empty()
-        && provider != "openrouter"
-    {
-        return super::super::responses::json_error(
-            hyper::StatusCode::FORBIDDEN,
-            "configuring a non-Swarm provider is disabled in cyber mode",
-        );
-    }
-    if body
-        .task
-        .as_deref()
-        .is_some_and(looks_like_full_identity_doc)
-    {
-        return bad_request("task must be mission text; use identity_doc for full IDENTITY.md");
-    }
-    let provider_fields_sent = !body.models.is_empty()
-        || body
-            .proxy_token
-            .as_ref()
-            .is_some_and(|t| has_text(Some(t.as_str())))
-        || has_text(body.proxy_base.as_deref());
-    if provider_fields_sent && !has_text(body.provider_name.as_deref()) {
-        return bad_request("provider_name is required with models, proxy_token or proxy_base");
+    if let Err(resp) = validate_configure_body(&body, state.boot_cyber) {
+        return *resp;
     }
     let http_auth = match auth::prepare_http_auth(body.http_bearer.as_ref(), state).await {
         Ok(auth) => auth,
@@ -359,15 +564,9 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
     let provider_requested = want_models || want_api_key || want_base_url;
     let provider_applied = provider_requested && has_config;
     let models_applied = want_models && provider_applied;
-    let active_selection = match (
-        body.active_provider.as_deref().map(str::trim),
-        body.active_model.as_deref().map(str::trim),
-    ) {
-        (None, None) => None,
-        (Some(provider), Some(model)) if !provider.is_empty() && !model.is_empty() => {
-            Some((provider, model))
-        }
-        _ => return bad_request("active_provider and active_model must be supplied together"),
+    let active_selection = match parse_active_selection(&body) {
+        Ok(selection) => selection,
+        Err(resp) => return *resp,
     };
     let model_selection_applied = active_selection.is_some() && has_config;
 
@@ -398,25 +597,7 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
     //    leaves it alone; an empty map clears it.  In cyber mode, drop any
     //    local stdio MCP entries so a config push can never register a local
     //    command-executing MCP server.
-    let filtered_mcp_servers: Option<serde_json::Map<String, Value>> =
-        body.mcp_servers.as_ref().map(|servers| {
-            if state.boot_cyber {
-                servers
-                    .iter()
-                    .filter(|(_, spec)| {
-                        spec.as_object().is_some_and(|obj| {
-                            obj.get("command").is_none()
-                                && obj.get("url").and_then(Value::as_str).is_some_and(|u| {
-                                    u.starts_with("http://") || u.starts_with("https://")
-                                })
-                        })
-                    })
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            } else {
-                servers.clone()
-            }
-        });
+    let filtered_mcp_servers = filter_mcp_servers(body.mcp_servers.as_ref(), state.boot_cyber);
     let mcp_applied = filtered_mcp_servers.is_some() && has_config;
     let telegram_proxy = (!state.boot_cyber)
         .then_some(body.telegram_proxy.as_ref())
@@ -488,30 +669,7 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
         || mcp_changed
         || telegram_changed;
 
-    let swarm_patch = swarm_runtime_patch(
-        body.proxy_base.as_deref(),
-        body.proxy_token
-            .as_ref()
-            .map(dyson_common::tokens::ProxyToken::as_str),
-        body.instance_id.as_deref(),
-    );
-    let swarm_runtime_applied = swarm_patch.is_some();
-    let swarm_runtime_changed = match &swarm_patch {
-        Some(SwarmRuntimePatch::Set {
-            proxy_url,
-            proxy_token,
-            instance_id,
-        }) => {
-            crate::swarm_cost::set_runtime_config_from_parts(proxy_url, proxy_token);
-            let _ = instance_id;
-            true
-        }
-        Some(SwarmRuntimePatch::Clear) => {
-            crate::swarm_cost::set_runtime_config(None);
-            true
-        }
-        _ => false,
-    };
+    let (swarm_runtime_applied, swarm_runtime_changed) = apply_swarm_runtime_patch(&body);
 
     // Eagerly reload the settings + ClientRegistry instead of waiting
     // for the 2s polling HotReloader to notice the mtime change.  Two
@@ -553,32 +711,7 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
     // a running `SseOutput` reading the live values without an
     // agent rebuild.  Both empty strings → clear the config (operator
     // turned ingest off explicitly).
-    let ingest_patch = runtime_patch(
-        body.ingest_url.as_deref(),
-        body.ingest_token
-            .as_ref()
-            .map(dyson_common::tokens::IngestToken::as_str),
-    );
-    let ingest_applied = ingest_patch.is_some();
-    let ingest_changed = match &ingest_patch {
-        Some(RuntimePatch::Set { url, token }) => {
-            let cfg = super::super::state::IngestConfig {
-                url: url.to_string(),
-                token: token.to_string(),
-            };
-            if let Ok(mut g) = state.ingest.lock() {
-                *g = Some(cfg);
-            }
-            true
-        }
-        Some(RuntimePatch::Clear) => {
-            if let Ok(mut g) = state.ingest.lock() {
-                *g = None;
-            }
-            true
-        }
-        _ => false,
-    };
+    let (ingest_applied, ingest_changed) = apply_ingest_patch(state, &body);
     // Update the runtime artifact-export target from the existing
     // `proxy_base` / `proxy_token` fields (falling back to `ingest_url` for
     // the Swarm origin when `proxy_base` is omitted).  No new configure wire
@@ -591,87 +724,8 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
             .map(dyson_common::tokens::ProxyToken::as_str),
         body.ingest_url.as_deref(),
     );
-    let state_sync_patch = runtime_patch(
-        body.state_sync_url.as_deref(),
-        body.state_sync_token
-            .as_ref()
-            .map(dyson_common::tokens::StateSyncToken::as_str),
-    );
-    let state_sync_applied = state_sync_patch.is_some();
-    let state_sync_changed = match &state_sync_patch {
-        Some(RuntimePatch::Set { url, token }) => {
-            crate::swarm_state_sync::set_config(Some(crate::swarm_state_sync::StateSyncConfig {
-                url: url.to_string(),
-                token: token.to_string(),
-            }));
-            true
-        }
-        Some(RuntimePatch::Clear) => {
-            crate::swarm_state_sync::set_config(None);
-            true
-        }
-        _ => false,
-    };
-    if state.boot_cyber {
-        let workspace = crate::util::resolve_tilde(snapshot.workspace.connection_string.expose());
-        crate::swarm_state_sync::note_cyber_configure(
-            &workspace,
-            body.state_restore.as_deref(),
-            body.instance_id.as_deref(),
-        );
-        if let Some(cyber) = &state.cyber {
-            if body.proxy_base.is_some() || body.proxy_token.is_some() || body.instance_id.is_some()
-            {
-                let effective_token = body
-                    .proxy_token
-                    .as_ref()
-                    .map(|t| t.as_str().to_owned())
-                    .or_else(|| {
-                        let snap = state.settings_snapshot();
-                        snap.providers
-                            .get("openrouter")
-                            .map(|p| p.api_key.expose().to_owned())
-                            .filter(|k| k != crate::controller::WARMUP_PLACEHOLDER)
-                    });
-                if let Err(error) = cyber.update_launcher_env(
-                    body.proxy_base.as_deref(),
-                    effective_token.as_deref(),
-                    body.instance_id.as_deref(),
-                ) {
-                    tracing::warn!(%error, "cyber: failed to update launcher.env on configure");
-                }
-            }
-            if let Some(servers) = filtered_mcp_servers.as_ref() {
-                if let Err(error) = cyber.update_mcp_servers(servers) {
-                    tracing::warn!(%error, "cyber: failed to update mcp-servers.json on configure");
-                }
-            } else if body.proxy_base.is_some() {
-                // Upstream changed: re-project any already-configured HTTP MCP servers.
-                let mut existing = serde_json::Map::new();
-                for skill in &state.settings_snapshot().skills {
-                    if let crate::config::SkillConfig::Mcp(mcp) = skill
-                        && let crate::config::McpTransportConfig::Http { url, headers, .. } =
-                            &mcp.transport
-                    {
-                        let hdrs: serde_json::Map<String, Value> = headers
-                            .iter()
-                            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                            .collect();
-                        existing.insert(
-                            mcp.name.clone(),
-                            serde_json::json!({ "url": url, "headers": hdrs }),
-                        );
-                    }
-                }
-                if !existing.is_empty()
-                    && let Err(error) = cyber.update_mcp_servers(&existing)
-                {
-                    tracing::warn!(%error, "cyber: failed to refresh mcp-servers.json on proxy_base change");
-                }
-            }
-            cyber.ledger.sync_mirror_now().await;
-        }
-    }
+    let (state_sync_applied, state_sync_changed) = apply_state_sync_patch(&body);
+    sync_cyber_after_configure(state, &snapshot, &body, filtered_mcp_servers.as_ref()).await;
     json_ok(&serde_json::json!({
         "ok": true,
         "http_auth_applied": body.http_bearer.is_some(),

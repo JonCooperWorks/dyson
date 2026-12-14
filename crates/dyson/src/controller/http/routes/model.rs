@@ -16,34 +16,75 @@ use super::super::responses::{
 use super::super::state::{ChatHandle, HttpState, RuntimeModelSelection};
 use super::super::wire::{MAX_SMALL_BODY, ModelSwitchBody};
 
-pub(super) async fn post(req: Request<hyper::body::Incoming>, state: Arc<HttpState>) -> Resp {
-    let body: ModelSwitchBody = match read_json_capped(req, MAX_SMALL_BODY).await {
-        Ok(b) => b,
-        Err(e) => return bad_request(&e),
-    };
+fn resolve_model_switch(
+    state: &HttpState,
+    body: &ModelSwitchBody,
+) -> Result<(RuntimeModelSelection, String, crate::config::LlmProvider), Box<Resp>> {
     if state.cyber_enabled() && body.provider != "openrouter" {
-        return json_error(
+        return Err(Box::new(json_error(
             hyper::StatusCode::FORBIDDEN,
             "switching to a non-Swarm provider is disabled in cyber mode",
-        );
+        )));
     }
     let snapshot = state.settings_snapshot();
-    let provider_cfg = match snapshot.providers.get(&body.provider) {
-        Some(c) => c,
-        None => return bad_request(&format!("unknown provider '{}'", body.provider)),
-    };
+    let provider_cfg = snapshot.providers.get(&body.provider).ok_or_else(|| {
+        Box::new(bad_request(&format!(
+            "unknown provider '{}'",
+            body.provider
+        )))
+    })?;
     let model = body
         .model
         .clone()
         .or_else(|| provider_cfg.models.first().cloned())
         .unwrap_or_default();
     if model.is_empty() {
-        return bad_request("provider has no configured models");
+        return Err(Box::new(bad_request("provider has no configured models")));
     }
     let provider_type = provider_cfg.provider_type.clone();
-    let selection = match RuntimeModelSelection::new(body.provider.clone(), model.clone()) {
-        Ok(selection) => selection,
+    let selection = RuntimeModelSelection::new(body.provider.clone(), model.clone())
+        .map_err(|e| Box::new(bad_request(&e)))?;
+    // The caller swaps, persists and reports the model exactly as requested;
+    // only the selection carries the trimmed form.
+    Ok((selection, model, provider_type))
+}
+
+async fn swap_loaded_agents(
+    state: &HttpState,
+    chat_id: Option<&str>,
+    client_for_swap: crate::agent::rate_limiter::RateLimitedHandle<Box<dyn crate::llm::LlmClient>>,
+    model: &str,
+    provider_type: &crate::config::LlmProvider,
+) -> Result<usize, Box<Resp>> {
+    let chats = state.chats.lock().await;
+    let targets: Vec<Arc<ChatHandle>> = match chat_id {
+        Some(id) => match chats.get(id) {
+            Some(h) => vec![Arc::clone(h)],
+            None => return Err(Box::new(not_found())),
+        },
+        None => chats.values().cloned().collect(),
+    };
+    drop(chats);
+
+    let mut swapped = 0usize;
+    for handle in targets {
+        let mut guard = handle.agent.lock().await;
+        if let Some(agent) = guard.as_mut() {
+            agent.swap_client(client_for_swap.clone(), model, provider_type);
+            swapped += 1;
+        }
+    }
+    Ok(swapped)
+}
+
+pub(super) async fn post(req: Request<hyper::body::Incoming>, state: Arc<HttpState>) -> Resp {
+    let body: ModelSwitchBody = match read_json_capped(req, MAX_SMALL_BODY).await {
+        Ok(b) => b,
         Err(e) => return bad_request(&e),
+    };
+    let (selection, model, provider_type) = match resolve_model_switch(&state, &body) {
+        Ok(resolved) => resolved,
+        Err(resp) => return *resp,
     };
     let client_for_swap = match state.registry.get(selection.provider()) {
         Ok(client) => client,
@@ -75,24 +116,18 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: Arc<HttpSta
         );
     }
 
-    let chats = state.chats.lock().await;
-    let targets: Vec<Arc<ChatHandle>> = match body.chat_id {
-        Some(id) => match chats.get(&id) {
-            Some(h) => vec![Arc::clone(h)],
-            None => return not_found(),
-        },
-        None => chats.values().cloned().collect(),
+    let swapped = match swap_loaded_agents(
+        &state,
+        body.chat_id.as_deref(),
+        client_for_swap,
+        &model,
+        &provider_type,
+    )
+    .await
+    {
+        Ok(n) => n,
+        Err(resp) => return *resp,
     };
-    drop(chats);
-
-    let mut swapped = 0usize;
-    for handle in targets {
-        let mut guard = handle.agent.lock().await;
-        if let Some(agent) = guard.as_mut() {
-            agent.swap_client(client_for_swap.clone(), &model, &provider_type);
-            swapped += 1;
-        }
-    }
 
     // Persist to dyson.json so the choice survives a restart and a
     // new conversation picks it up as the default.  Before this

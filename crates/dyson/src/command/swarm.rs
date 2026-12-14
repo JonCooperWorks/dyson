@@ -91,23 +91,42 @@ const DEFAULT_IMAGE_MODEL: &str = "google/gemini-3-pro-image-preview";
 const CHATGPT_SUBSCRIPTION_PROVIDER: &str = "chatgpt-subscription";
 const CLAUDE_SUBSCRIPTION_PROVIDER: &str = "claude-subscription";
 
-pub async fn run() -> Result<()> {
-    let bearer = std::env::var("SWARM_BEARER_TOKEN").unwrap_or_default();
-    let bind = std::env::var("DYSON_BIND").unwrap_or_else(|_| DEFAULT_BIND.into());
-    let home = std::env::var("DYSON_HOME").unwrap_or_else(|_| DEFAULT_DYSON_HOME.into());
-    let proxy_url = std::env::var(ENV_PROXY_URL).unwrap_or_default();
-    let task = std::env::var("SWARM_TASK").unwrap_or_default();
-    let name = std::env::var("SWARM_NAME").unwrap_or_default();
-    let instance_id = std::env::var(ENV_INSTANCE_ID).unwrap_or_default();
-    let model = std::env::var("SWARM_MODEL").unwrap_or_default();
-    let cyber = dyson::cyber::is_cyber_env_enabled();
+struct SwarmBootEnv {
+    bearer: String,
+    bind: String,
+    home: String,
+    proxy_url: String,
+    task: String,
+    name: String,
+    instance_id: String,
+    model: String,
+    cyber: bool,
     // Optional builtin-tool allowlist.  Swarm only stamps this on the
     // env envelope when the operator picked a strict subset (or asked
     // for zero tools); when unset, dyson registers every builtin.
     // Empty CSV ("") means "register zero tools".
-    let tools_csv = std::env::var("SWARM_TOOLS").ok();
+    tools_csv: Option<String>,
+}
 
-    let home_path = PathBuf::from(&home);
+impl SwarmBootEnv {
+    fn from_env() -> Self {
+        Self {
+            bearer: std::env::var("SWARM_BEARER_TOKEN").unwrap_or_default(),
+            bind: std::env::var("DYSON_BIND").unwrap_or_else(|_| DEFAULT_BIND.into()),
+            home: std::env::var("DYSON_HOME").unwrap_or_else(|_| DEFAULT_DYSON_HOME.into()),
+            proxy_url: std::env::var(ENV_PROXY_URL).unwrap_or_default(),
+            task: std::env::var("SWARM_TASK").unwrap_or_default(),
+            name: std::env::var("SWARM_NAME").unwrap_or_default(),
+            instance_id: std::env::var(ENV_INSTANCE_ID).unwrap_or_default(),
+            model: std::env::var("SWARM_MODEL").unwrap_or_default(),
+            cyber: dyson::cyber::is_cyber_env_enabled(),
+            tools_csv: std::env::var("SWARM_TOOLS").ok(),
+        }
+    }
+}
+
+fn prepare_swarm_dirs(home: &str, cyber: bool) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let home_path = PathBuf::from(home);
     std::fs::create_dir_all(&home_path)
         .map_err(|e| DysonError::Config(format!("create dyson home {home}: {e}")))?;
     // In cyber mode, launchers expect the workspace at `/workspace` (overridable
@@ -127,31 +146,30 @@ pub async fn run() -> Result<()> {
     let chats = home_path.join("chats");
     std::fs::create_dir_all(&chats)
         .map_err(|e| DysonError::Config(format!("create chats dir {chats:?}: {e}")))?;
+    Ok((home_path, workspace, chats))
+}
 
+fn seed_identity_md(workspace: &Path, env: &SwarmBootEnv) {
     // IDENTITY.md is what `Workspace::system_prompt` injects under the
     // "## IDENTITY" section of the agent's system prompt — so this is
     // the file the model actually reads on every turn.  Bake the task
     // in here too so the agent has its mission alongside its name.
-    if !name.is_empty() || !instance_id.is_empty() || !task.is_empty() {
+    if !env.name.is_empty() || !env.instance_id.is_empty() || !env.task.is_empty() {
         let identity = workspace.join("IDENTITY.md");
         if !identity.exists() {
-            let body = build_identity_md(&name, &instance_id, &task);
+            let body = build_identity_md(&env.name, &env.instance_id, &env.task);
             let _ = std::fs::write(&identity, body);
         }
     }
+}
 
-    // Materialize the box's SSH identity into ~/.ssh from the SWARM_SSH_*
-    // envelope so the agent has a stable key to push to git / SSH out with.
-    // Written to the process HOME (dyson runs as root → /root/.ssh), not
-    // DYSON_HOME, since ssh/git read $HOME/.ssh. Idempotent: a rotation or
-    // a user-placed key always wins. Best-effort — a bad key must not block
-    // boot.
-    if let Err(e) = seed_ssh_key_from_env() {
-        tracing::warn!(error = %e, "swarm: failed to seed ~/.ssh from SWARM_SSH_*");
-    }
-
-    let auth_block = swarm_http_auth(&home_path, &bearer)?;
-
+fn write_swarm_dyson_json(
+    home_path: &Path,
+    workspace: &Path,
+    chats: &Path,
+    auth_block: serde_json::Value,
+    env: &SwarmBootEnv,
+) -> Result<PathBuf> {
     // Provider config — swarm's /llm proxy fronts the upstream LLM APIs.
     // The proxy token never ships in the env: Swarm delivers it through
     // /api/admin/configure. Until then the provider carries a placeholder
@@ -164,14 +182,14 @@ pub async fn run() -> Result<()> {
     // request's env (swarm refuses the create otherwise — see the
     // orchestrator's instance.rs).
     let api_key = dyson::controller::WARMUP_PLACEHOLDER.to_string();
-    let model_id = if model.is_empty() {
+    let model_id = if env.model.is_empty() {
         dyson::controller::WARMUP_PLACEHOLDER.to_string()
     } else {
-        model
+        env.model.clone()
     };
     let workspace_str = workspace.to_string_lossy().into_owned();
     let chats_str = chats.to_string_lossy().into_owned();
-    let tools = tools_csv.as_deref().map(|csv| {
+    let tools = env.tools_csv.as_deref().map(|csv| {
         csv.split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -179,16 +197,16 @@ pub async fn run() -> Result<()> {
             .collect::<Vec<_>>()
     });
     let cfg = build_swarm_config(SwarmConfigInputs {
-        bind: &bind,
-        proxy_url: &proxy_url,
+        bind: &env.bind,
+        proxy_url: &env.proxy_url,
         api_key: &api_key,
         model_id: &model_id,
         workspace_str: &workspace_str,
         chats_str: &chats_str,
-        instance_id: &instance_id,
+        instance_id: &env.instance_id,
         auth_block,
         tools: tools.as_deref(),
-        cyber,
+        cyber: env.cyber,
     });
 
     let cfg_path = home_path.join("dyson.json");
@@ -196,42 +214,70 @@ pub async fn run() -> Result<()> {
         .map_err(|e| DysonError::Config(format!("serialize dyson.json: {e}")))?;
     std::fs::write(&cfg_path, cfg_bytes)
         .map_err(|e| DysonError::Config(format!("write {cfg_path:?}: {e}")))?;
+    Ok(cfg_path)
+}
 
-    if cyber {
-        let forwarder_bind = dyson_cyber::launcher_env::DEFAULT_FORWARDER_BIND;
-        dyson::cyber::spawn_identity_forwarder(
-            forwarder_bind,
-            (!proxy_url.is_empty()).then_some(proxy_url.as_str()),
-        );
-        if let Err(e) = dyson_cyber::launcher_env::write_launcher_env(
-            std::path::Path::new(dyson_cyber::launcher_env::DEFAULT_LAUNCHER_ENV),
-            &dyson_cyber::launcher_env::LauncherEnvConfig {
-                proxy_url: dyson_cyber::launcher_env::forwarder_llm_url(forwarder_bind),
-                proxy_token: None,
-                instance_id: (!instance_id.is_empty()).then(|| instance_id.clone()),
-            },
-        ) {
-            tracing::warn!(error = %e, "cyber: failed to write initial launcher.env");
-        }
-        if let Err(e) = dyson_cyber::launcher_env::write_mcp_servers(
-            std::path::Path::new(dyson_cyber::launcher_env::DEFAULT_MCP_CONFIG),
-            &serde_json::Map::new(),
-            dyson_cyber::launcher_env::normalize_swarm_llm_upstream(&proxy_url).as_deref(),
-            &dyson_cyber::launcher_env::forwarder_origin(forwarder_bind),
-        ) {
-            tracing::warn!(error = %e, "cyber: failed to write initial mcp-servers.json");
-        }
+fn init_cyber_boot_files(proxy_url: &str, instance_id: &str) {
+    let forwarder_bind = dyson_cyber::launcher_env::DEFAULT_FORWARDER_BIND;
+    dyson::cyber::spawn_identity_forwarder(
+        forwarder_bind,
+        (!proxy_url.is_empty()).then_some(proxy_url),
+    );
+    if let Err(e) = dyson_cyber::launcher_env::write_launcher_env(
+        std::path::Path::new(dyson_cyber::launcher_env::DEFAULT_LAUNCHER_ENV),
+        &dyson_cyber::launcher_env::LauncherEnvConfig {
+            proxy_url: dyson_cyber::launcher_env::forwarder_llm_url(forwarder_bind),
+            proxy_token: None,
+            instance_id: (!instance_id.is_empty()).then(|| instance_id.to_owned()),
+        },
+    ) {
+        tracing::warn!(error = %e, "cyber: failed to write initial launcher.env");
     }
+    if let Err(e) = dyson_cyber::launcher_env::write_mcp_servers(
+        std::path::Path::new(dyson_cyber::launcher_env::DEFAULT_MCP_CONFIG),
+        &serde_json::Map::new(),
+        dyson_cyber::launcher_env::normalize_swarm_llm_upstream(proxy_url).as_deref(),
+        &dyson_cyber::launcher_env::forwarder_origin(forwarder_bind),
+    ) {
+        tracing::warn!(error = %e, "cyber: failed to write initial mcp-servers.json");
+    }
+}
 
+fn consume_configure_preseed(home_path: &Path) {
     // If swarm placed a configure-secret preseed file in the dyson
     // home before bringing the instance up, hash it into
     // configure_secret_hash now — before the HTTP listener is bound —
     // so /api/admin/configure has no TOFU mint window.
-    match dyson::controller::http::preseed_configure_hash(&home_path) {
+    match dyson::controller::http::preseed_configure_hash(home_path) {
         Ok(true) => tracing::info!("preseed: configure secret hashed at boot"),
         Ok(false) => {}
         Err(e) => tracing::warn!(error = %e, "preseed: failed to consume configure preseed"),
     }
+}
+
+pub async fn run() -> Result<()> {
+    let env = SwarmBootEnv::from_env();
+    let (home_path, workspace, chats) = prepare_swarm_dirs(&env.home, env.cyber)?;
+    seed_identity_md(&workspace, &env);
+
+    // Materialize the box's SSH identity into ~/.ssh from the SWARM_SSH_*
+    // envelope so the agent has a stable key to push to git / SSH out with.
+    // Written to the process HOME (dyson runs as root → /root/.ssh), not
+    // DYSON_HOME, since ssh/git read $HOME/.ssh. Idempotent: a rotation or
+    // a user-placed key always wins. Best-effort — a bad key must not block
+    // boot.
+    if let Err(e) = seed_ssh_key_from_env() {
+        tracing::warn!(error = %e, "swarm: failed to seed ~/.ssh from SWARM_SSH_*");
+    }
+
+    let auth_block = swarm_http_auth(&home_path, &env.bearer)?;
+    let cfg_path = write_swarm_dyson_json(&home_path, &workspace, &chats, auth_block, &env)?;
+
+    if env.cyber {
+        init_cyber_boot_files(&env.proxy_url, &env.instance_id);
+    }
+
+    consume_configure_preseed(&home_path);
 
     // A managed-dyson always serves the browser SPA (the http controller in
     // the config above), which answers MCP `elicitation/create` prompts. Turn
@@ -250,15 +296,15 @@ pub async fn run() -> Result<()> {
     dyson::swarm_state_sync::spawn_worker_with_mode(
         workspace.clone(),
         chats.clone(),
-        cyber,
-        (!instance_id.is_empty()).then(|| instance_id.clone()),
+        env.cyber,
+        (!env.instance_id.is_empty()).then(|| env.instance_id.clone()),
     );
 
     tracing::info!(
-        bind = %bind,
-        instance = %instance_id,
-        name = %name,
-        task_set = !task.is_empty(),
+        bind = %env.bind,
+        instance = %env.instance_id,
+        name = %env.name,
+        task_set = !env.task.is_empty(),
         "dyson swarm — starting HTTP controller"
     );
 

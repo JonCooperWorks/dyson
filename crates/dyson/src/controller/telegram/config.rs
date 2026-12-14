@@ -131,33 +131,8 @@ impl TelegramController {
                 }
             };
 
-        match (&tg_config.bot_token, &tg_config.proxy) {
-            (Some(_), Some(_)) => {
-                tracing::error!(
-                    "Telegram controller config must set either bot_token or proxy, not both"
-                );
-                return None;
-            }
-            (None, None) => {
-                tracing::error!("Telegram controller config requires either bot_token or proxy");
-                return None;
-            }
-            _ => {}
-        }
-
-        if tg_config.allowed_chat_ids.is_empty() && !tg_config.allow_all_chats {
-            tracing::error!(
-                "Telegram controller has no allowed_chat_ids and allow_all_chats is not set. \
-                 Either add chat IDs to allowed_chat_ids or set \"allow_all_chats\": true \
-                 to explicitly allow messages from any chat."
-            );
+        if !validate_telegram_transport(&tg_config) || !validate_telegram_access(&tg_config) {
             return None;
-        }
-
-        if tg_config.allowed_chat_ids.is_empty() {
-            tracing::warn!(
-                "Telegram bot will accept messages from ANY chat (allow_all_chats is set)"
-            );
         }
 
         Some(Self {
@@ -187,4 +162,37 @@ impl TelegramController {
             .expect("telegram config validation requires bot_token or proxy");
         BotApi::new(token.expose())
     }
+}
+
+fn validate_telegram_transport(tg_config: &TelegramControllerConfig) -> bool {
+    match (&tg_config.bot_token, &tg_config.proxy) {
+        (Some(_), Some(_)) => {
+            tracing::error!(
+                "Telegram controller config must set either bot_token or proxy, not both"
+            );
+            false
+        }
+        (None, None) => {
+            tracing::error!("Telegram controller config requires either bot_token or proxy");
+            false
+        }
+        _ => true,
+    }
+}
+
+fn validate_telegram_access(tg_config: &TelegramControllerConfig) -> bool {
+    if tg_config.allowed_chat_ids.is_empty() && !tg_config.allow_all_chats {
+        tracing::error!(
+            "Telegram controller has no allowed_chat_ids and allow_all_chats is not set. \
+             Either add chat IDs to allowed_chat_ids or set \"allow_all_chats\": true \
+             to explicitly allow messages from any chat."
+        );
+        return false;
+    }
+
+    if tg_config.allowed_chat_ids.is_empty() {
+        tracing::warn!("Telegram bot will accept messages from ANY chat (allow_all_chats is set)");
+    }
+
+    true
 }

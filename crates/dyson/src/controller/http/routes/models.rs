@@ -173,6 +173,35 @@ fn catalogue_request(url: &str, key: &str) -> reqwest::RequestBuilder {
     workload_identity::attach(client.get(url).bearer_auth(key), key)
 }
 
+async fn parse_catalogue_response(resp: reqwest::Response) -> Option<Vec<ModelEntry>> {
+    match resp.json::<serde_json::Value>().await {
+        Ok(body) if body["data"].is_array() => Some(normalize(&body)),
+        Ok(_) => {
+            tracing::warn!("model catalogue: upstream response missing data array");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("model catalogue: upstream body was not JSON");
+            None
+        }
+    }
+}
+
+async fn fetch_upstream_catalogue(url: &str, api_key: &str) -> Option<Vec<ModelEntry>> {
+    let fetched = catalogue_request(url, api_key).send().await;
+    match fetched {
+        Ok(resp) if resp.status().is_success() => parse_catalogue_response(resp).await,
+        Ok(resp) => {
+            tracing::warn!(status = %resp.status(), "model catalogue: upstream non-2xx");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("model catalogue: upstream request failed");
+            None
+        }
+    }
+}
+
 pub(super) async fn list(state: &HttpState) -> Resp {
     // Resolve the active provider only as a fallback for standalone configs.
     // On managed Dysons the named `openrouter` route remains the catalogue
@@ -206,31 +235,7 @@ pub(super) async fn list(state: &HttpState) -> Resp {
         }));
     }
 
-    let fetched = catalogue_request(&url, provider_cfg.api_key.expose())
-        .send()
-        .await;
-
-    let models = match fetched {
-        Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
-            Ok(body) if body["data"].is_array() => Some(normalize(&body)),
-            Ok(_) => {
-                tracing::warn!("model catalogue: upstream response missing data array");
-                None
-            }
-            Err(_) => {
-                tracing::warn!("model catalogue: upstream body was not JSON");
-                None
-            }
-        },
-        Ok(resp) => {
-            tracing::warn!(status = %resp.status(), "model catalogue: upstream non-2xx");
-            None
-        }
-        Err(_) => {
-            tracing::warn!("model catalogue: upstream request failed");
-            None
-        }
-    };
+    let models = fetch_upstream_catalogue(&url, provider_cfg.api_key.expose()).await;
 
     match models {
         Some(models) => {

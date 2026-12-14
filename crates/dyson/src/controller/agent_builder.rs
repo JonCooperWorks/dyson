@@ -81,10 +81,46 @@ pub async fn build_agent_with_cyber(
         ws.nudge_interval()
     };
 
+    let (skills, sandbox) =
+        build_skills_and_sandbox(settings, &workspace, workspace_root, registry).await;
+
+    let mut builder = crate::agent::Agent::builder(client, sandbox)
+        .skills(skills)
+        .settings(&agent_settings)
+        .workspace(workspace)
+        .nudge_interval(nudge_interval);
+    if let Some(rt) = cyber.filter(|_| settings.cyber.enabled) {
+        builder = builder.cyber(rt);
+    }
+    if !settings.cyber.enabled
+        && let Some(transcriber) = crate::media::audio::create_transcriber(settings)
+    {
+        builder = builder.transcriber(transcriber);
+    }
+
+    // Create advisor if smartest_model is configured (disabled in cyber mode).
+    if !settings.cyber.enabled
+        && let Some(advisor) = build_advisor(settings, registry)
+    {
+        builder = builder.advisor(advisor);
+    }
+
+    builder.build()
+}
+
+async fn build_skills_and_sandbox(
+    settings: &Settings,
+    workspace: &crate::workspace::WorkspaceHandle,
+    workspace_root: std::path::PathBuf,
+    registry: &ClientRegistry,
+) -> (
+    Vec<Box<dyn crate::skill::Skill>>,
+    std::sync::Arc<dyn crate::sandbox::Sandbox>,
+) {
     let base_sandbox =
         crate::sandbox::create_sandbox(&settings.sandbox, settings.sandbox_bypass.clone());
 
-    let (skills, sandbox) = if settings.cyber.enabled {
+    if settings.cyber.enabled {
         let (skills, remote_http_mcp_tools) = {
             let ws = workspace.read().await;
             crate::skill::create_skills_with_cyber(
@@ -95,7 +131,7 @@ pub async fn build_agent_with_cyber(
                     workspace_root.clone(),
                     std::collections::HashSet::new(),
                 )),
-                Some(std::sync::Arc::clone(&workspace)),
+                Some(std::sync::Arc::clone(workspace)),
                 registry,
             )
             .await
@@ -114,81 +150,72 @@ pub async fn build_agent_with_cyber(
                 settings,
                 Some(&**ws),
                 std::sync::Arc::clone(&base_sandbox),
-                Some(std::sync::Arc::clone(&workspace)),
+                Some(std::sync::Arc::clone(workspace)),
                 registry,
             )
             .await
         };
         (skills, base_sandbox)
+    }
+}
+
+fn resolve_advisor_provider_type(
+    settings: &Settings,
+    provider_name: &str,
+) -> crate::config::LlmProvider {
+    settings
+        .providers
+        .get(provider_name)
+        .map(|pc| pc.provider_type.clone())
+        .unwrap_or_else(|| {
+            tracing::warn!(
+                provider = provider_name,
+                "advisor provider not found, falling back to generic"
+            );
+            crate::config::LlmProvider::OpenAi // will use generic path
+        })
+}
+
+fn build_advisor(
+    settings: &Settings,
+    registry: &ClientRegistry,
+) -> Option<Box<dyn crate::advisor::Advisor>> {
+    let smartest_model = settings.agent.smartest_model.as_deref()?;
+    let Some((provider_name, advisor_model)) = smartest_model.split_once('/') else {
+        tracing::warn!(
+            smartest_model = smartest_model,
+            "smartest_model must be in 'provider/model' format (e.g. 'claude/claude-opus-4-6')"
+        );
+        return None;
     };
 
-    let mut builder = crate::agent::Agent::builder(client, sandbox)
-        .skills(skills)
-        .settings(&agent_settings)
-        .workspace(workspace)
-        .nudge_interval(nudge_interval);
-    if let Some(rt) = cyber.filter(|_| settings.cyber.enabled) {
-        builder = builder.cyber(rt);
-    }
-    if !settings.cyber.enabled
-        && let Some(transcriber) = crate::media::audio::create_transcriber(settings)
-    {
-        builder = builder.transcriber(transcriber);
+    // Skip if the advisor is the currently loaded model.
+    let is_same_model = settings.providers.get(provider_name).is_some_and(|pc| {
+        pc.provider_type == settings.agent.provider && advisor_model == settings.agent.model
+    });
+    if is_same_model {
+        tracing::info!(
+            smartest_model = smartest_model,
+            "advisor model is the currently loaded model, skipping"
+        );
+        return None;
     }
 
-    // Create advisor if smartest_model is configured (disabled in cyber mode).
-    if !settings.cyber.enabled
-        && let Some(ref smartest_model) = settings.agent.smartest_model
-    {
-        if let Some((provider_name, advisor_model)) = smartest_model.split_once('/') {
-            // Skip if the advisor is the currently loaded model.
-            let is_same_model = settings.providers.get(provider_name).is_some_and(|pc| {
-                pc.provider_type == settings.agent.provider && advisor_model == settings.agent.model
-            });
-
-            if !is_same_model {
-                let advisor_provider_type = settings
-                    .providers
-                    .get(provider_name)
-                    .map(|pc| pc.provider_type.clone())
-                    .unwrap_or_else(|| {
-                        tracing::warn!(
-                            provider = provider_name,
-                            "advisor provider not found, falling back to generic"
-                        );
-                        crate::config::LlmProvider::OpenAi // will use generic path
-                    });
-
-                let advisor_client = match registry.get(provider_name) {
-                    Ok(handle) => handle,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to create advisor client, skipping");
-                        return builder.build();
-                    }
-                };
-
-                let advisor = crate::advisor::create_advisor(
-                    &settings.agent.provider,
-                    &advisor_provider_type,
-                    advisor_model,
-                    advisor_client,
-                );
-                builder = builder.advisor(advisor);
-            } else {
-                tracing::info!(
-                    smartest_model = smartest_model.as_str(),
-                    "advisor model is the currently loaded model, skipping"
-                );
-            }
-        } else {
-            tracing::warn!(
-                smartest_model = smartest_model.as_str(),
-                "smartest_model must be in 'provider/model' format (e.g. 'claude/claude-opus-4-6')"
-            );
+    let advisor_provider_type = resolve_advisor_provider_type(settings, provider_name);
+    let advisor_client = match registry.get(provider_name) {
+        Ok(handle) => handle,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to create advisor client, skipping");
+            return None;
         }
-    }
+    };
 
-    builder.build()
+    Some(crate::advisor::create_advisor(
+        &settings.agent.provider,
+        &advisor_provider_type,
+        advisor_model,
+        advisor_client,
+    ))
 }
 
 /// Tools available to public agents — workspace memory + web research.

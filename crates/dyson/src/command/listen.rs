@@ -71,6 +71,82 @@ fn build_controllers(
     Ok(controllers)
 }
 
+async fn wait_for_shutdown_signal() {
+    // Wait for Ctrl-C (SIGINT).
+    let ctrl_c = tokio::signal::ctrl_c();
+
+    // On Unix, also listen for SIGTERM for graceful container shutdown.
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            // INVARIANT: signal handler registration only fails if the OS
+            // signal subsystem is broken — fatal, no recovery possible.
+            .expect("failed to register SIGTERM handler");
+
+        tokio::select! {
+            _ = ctrl_c => tracing::info!("received SIGINT"),
+            _ = sigterm.recv() => tracing::info!("received SIGTERM"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
+        tracing::info!("received SIGINT");
+    }
+}
+
+async fn run_single_controller(
+    controller: Box<dyn Controller>,
+    settings: &dyson::config::Settings,
+    registry: &std::sync::Arc<dyson::controller::ClientRegistry>,
+) -> dyson_core::error::Result<()> {
+    tracing::info!(controller = controller.name(), "starting controller");
+    tokio::select! {
+        result = controller.run(settings, registry) => { result?; }
+        _ = wait_for_shutdown_signal() => {
+            tracing::info!("shutting down");
+        }
+    }
+    Ok(())
+}
+
+async fn run_multiple_controllers(
+    controllers: Vec<Box<dyn Controller>>,
+    settings: &dyson::config::Settings,
+    registry: &std::sync::Arc<dyson::controller::ClientRegistry>,
+) {
+    let mut handles = Vec::new();
+    for controller in controllers {
+        let settings = settings.clone();
+        let registry = std::sync::Arc::clone(registry);
+        let name = controller.name().to_string();
+        tracing::info!(controller = name, "starting controller");
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = controller.run(&settings, &registry).await {
+                tracing::error!(controller = name, error = %e, "controller failed");
+            }
+        }));
+    }
+
+    // Wait for either all controllers to finish or a shutdown signal.
+    tokio::select! {
+        _ = async {
+            for handle in &mut handles {
+                let _ = handle.await;
+            }
+        } => {}
+        _ = wait_for_shutdown_signal() => {
+            tracing::info!("shutting down — aborting controllers");
+            for handle in &handles {
+                handle.abort();
+            }
+            // Give controllers a grace period to clean up.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    }
+}
+
 /// Run `dyson listen`.
 pub async fn run(
     config: Option<PathBuf>,
@@ -117,74 +193,14 @@ pub async fn run(
         std::sync::Arc::clone(&registry),
     );
 
-    let shutdown = async {
-        // Wait for Ctrl-C (SIGINT).
-        let ctrl_c = tokio::signal::ctrl_c();
-
-        // On Unix, also listen for SIGTERM for graceful container shutdown.
-        #[cfg(unix)]
-        {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    // INVARIANT: signal handler registration only fails if the OS
-                    // signal subsystem is broken — fatal, no recovery possible.
-                    .expect("failed to register SIGTERM handler");
-
-            tokio::select! {
-                _ = ctrl_c => tracing::info!("received SIGINT"),
-                _ = sigterm.recv() => tracing::info!("received SIGTERM"),
-            }
-        }
-
-        #[cfg(not(unix))]
-        {
-            let _ = ctrl_c.await;
-            tracing::info!("received SIGINT");
-        }
-    };
-
     if controllers.len() == 1 {
         let controller = controllers
             .into_iter()
             .next()
             .expect("length checked above");
-        tracing::info!(controller = controller.name(), "starting controller");
-        tokio::select! {
-            result = controller.run(&settings, &registry) => { result?; }
-            _ = shutdown => {
-                tracing::info!("shutting down");
-            }
-        }
+        run_single_controller(controller, &settings, &registry).await?;
     } else {
-        let mut handles = Vec::new();
-        for controller in controllers {
-            let settings = settings.clone();
-            let registry = std::sync::Arc::clone(&registry);
-            let name = controller.name().to_string();
-            tracing::info!(controller = name, "starting controller");
-            handles.push(tokio::spawn(async move {
-                if let Err(e) = controller.run(&settings, &registry).await {
-                    tracing::error!(controller = name, error = %e, "controller failed");
-                }
-            }));
-        }
-
-        // Wait for either all controllers to finish or a shutdown signal.
-        tokio::select! {
-            _ = async {
-                for handle in &mut handles {
-                    let _ = handle.await;
-                }
-            } => {}
-            _ = shutdown => {
-                tracing::info!("shutting down — aborting controllers");
-                for handle in &handles {
-                    handle.abort();
-                }
-                // Give controllers a grace period to clean up.
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            }
-        }
+        run_multiple_controllers(controllers, &settings, &registry).await;
     }
 
     Ok(())

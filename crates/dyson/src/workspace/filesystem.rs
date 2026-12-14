@@ -96,6 +96,96 @@ fn check_or_stamp_version(path: &Path) -> Result<()> {
     }
 }
 
+/// Maximum size for any single workspace file.  Files larger than this are
+/// skipped with a warning to avoid excessive memory usage.
+const MAX_WORKSPACE_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
+
+fn load_top_level_markdown(path: &Path, files: &mut HashMap<String, String>) -> Result<()> {
+    for entry in std::fs::read_dir(path)
+        .map_err(|e| DysonError::Config(format!("cannot read workspace dir: {e}")))?
+    {
+        let entry = entry.map_err(DysonError::Io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Use path().is_file() instead of file_type().is_file() so that
+        // symlinks to .md files are followed (used by channel workspaces
+        // that symlink SOUL.md/IDENTITY.md from the main workspace).
+        if name.ends_with(".md") && entry.path().is_file() {
+            if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_WORKSPACE_FILE_SIZE {
+                tracing::warn!(file = %name, "skipping workspace file — exceeds 10 MB size limit");
+                continue;
+            }
+            let content = std::fs::read_to_string(entry.path())?;
+            files.insert(name, content);
+        }
+    }
+    Ok(())
+}
+
+fn load_memory_markdown(path: &Path, files: &mut HashMap<String, String>) -> Result<()> {
+    let memory_dir = path.join("memory");
+    if !memory_dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(&memory_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".md") {
+            if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_WORKSPACE_FILE_SIZE {
+                tracing::warn!(file = %format!("memory/{name}"), "skipping workspace file — exceeds 10 MB size limit");
+                continue;
+            }
+            let content = std::fs::read_to_string(entry.path())?;
+            files.insert(format!("memory/{name}"), content);
+        }
+    }
+    Ok(())
+}
+
+fn load_skill_files(path: &Path, files: &mut HashMap<String, String>) -> Result<()> {
+    // Read skills/*/SKILL.md files so load_skill can find them via ws.get().
+    // Metadata is loaded too so marketplace provenance survives cold UI
+    // loads and tests can inspect it through the same workspace surface.
+    let skills_dir = path.join("skills");
+    if !skills_dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(&skills_dir)? {
+        let entry = entry?;
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        let skill_md = entry.path().join("SKILL.md");
+        if entry.path().is_dir() && skill_md.is_file() {
+            let content = std::fs::read_to_string(&skill_md)?;
+            files.insert(format!("skills/{dir_name}/SKILL.md"), content);
+            let metadata = entry.path().join("dyson-skill.json");
+            if metadata.is_file() {
+                let content = std::fs::read_to_string(&metadata)?;
+                files.insert(format!("skills/{dir_name}/dyson-skill.json"), content);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_workspace_file(workspace_root: &Path, name: &str, content: &str) -> Result<()> {
+    // Re-validate at the disk boundary in case a key was inserted
+    // through a path that bypassed set()/append().
+    let file_path = match workspace_child_path(workspace_root, name) {
+        Ok(p) => p,
+        Err(_) => {
+            tracing::warn!(name = %name, "workspace.save skipped unsafe key");
+            return Ok(());
+        }
+    };
+
+    // Ensure parent directory exists (for memory/ files).
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    std::fs::write(&file_path, content)?;
+    Ok(())
+}
+
 impl FilesystemWorkspace {
     /// Load a workspace from a directory.
     ///
@@ -115,46 +205,8 @@ impl FilesystemWorkspace {
         check_or_stamp_version(path)?;
 
         let mut files = HashMap::new();
-
-        // Maximum size for any single workspace file.  Files larger than
-        // this are skipped with a warning to avoid excessive memory usage.
-        const MAX_WORKSPACE_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
-
-        // Read top-level .md files.
-        for entry in std::fs::read_dir(path)
-            .map_err(|e| DysonError::Config(format!("cannot read workspace dir: {e}")))?
-        {
-            let entry = entry.map_err(DysonError::Io)?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // Use path().is_file() instead of file_type().is_file() so that
-            // symlinks to .md files are followed (used by channel workspaces
-            // that symlink SOUL.md/IDENTITY.md from the main workspace).
-            if name.ends_with(".md") && entry.path().is_file() {
-                if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_WORKSPACE_FILE_SIZE {
-                    tracing::warn!(file = %name, "skipping workspace file — exceeds 10 MB size limit");
-                    continue;
-                }
-                let content = std::fs::read_to_string(entry.path())?;
-                files.insert(name, content);
-            }
-        }
-
-        // Read memory/ journal files.
-        let memory_dir = path.join("memory");
-        if memory_dir.exists() {
-            for entry in std::fs::read_dir(&memory_dir)? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".md") {
-                    if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_WORKSPACE_FILE_SIZE {
-                        tracing::warn!(file = %format!("memory/{name}"), "skipping workspace file — exceeds 10 MB size limit");
-                        continue;
-                    }
-                    let content = std::fs::read_to_string(entry.path())?;
-                    files.insert(format!("memory/{name}"), content);
-                }
-            }
-        }
+        load_top_level_markdown(path, &mut files)?;
+        load_memory_markdown(path, &mut files)?;
 
         // Read kb/ files recursively (raw sources, wiki articles, INDEX.md).
         let kb_dir = path.join("kb");
@@ -162,26 +214,7 @@ impl FilesystemWorkspace {
             read_dir_recursive(&kb_dir, "kb", &mut files);
         }
 
-        // Read skills/*/SKILL.md files so load_skill can find them via ws.get().
-        // Metadata is loaded too so marketplace provenance survives cold UI
-        // loads and tests can inspect it through the same workspace surface.
-        let skills_dir = path.join("skills");
-        if skills_dir.exists() {
-            for entry in std::fs::read_dir(&skills_dir)? {
-                let entry = entry?;
-                let dir_name = entry.file_name().to_string_lossy().into_owned();
-                let skill_md = entry.path().join("SKILL.md");
-                if entry.path().is_dir() && skill_md.is_file() {
-                    let content = std::fs::read_to_string(&skill_md)?;
-                    files.insert(format!("skills/{dir_name}/SKILL.md"), content);
-                    let metadata = entry.path().join("dyson-skill.json");
-                    if metadata.is_file() {
-                        let content = std::fs::read_to_string(&metadata)?;
-                        files.insert(format!("skills/{dir_name}/dyson-skill.json"), content);
-                    }
-                }
-            }
-        }
+        load_skill_files(path, &mut files)?;
 
         // Open (or create) the FTS5 memory store.
         let memory_store = MemoryStore::open(&path.join("memory.db"))?;
@@ -448,22 +481,7 @@ impl Workspace for FilesystemWorkspace {
 
         for name in dirty.iter() {
             if let Some(content) = self.files.get(name) {
-                // Re-validate at the disk boundary in case a key was inserted
-                // through a path that bypassed set()/append().
-                let file_path = match workspace_child_path(&self.path, name) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        tracing::warn!(name = %name, "workspace.save skipped unsafe key");
-                        continue;
-                    }
-                };
-
-                // Ensure parent directory exists (for memory/ files).
-                if let Some(parent) = file_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-
-                std::fs::write(&file_path, content)?;
+                write_workspace_file(&self.path, name, content)?;
             }
         }
 

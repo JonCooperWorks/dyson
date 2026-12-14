@@ -82,65 +82,68 @@ pub fn enforce_cyber_settings(settings: &mut Settings) {
     });
 }
 
+fn parse_single_provider(
+    name: &str,
+    jp: JsonProviderConfig,
+    secrets: &SecretRegistry,
+) -> Option<ProviderConfig> {
+    let Some(provider_type) = crate::llm::registry::from_name(&jp.provider_type) else {
+        tracing::warn!(
+            provider = name,
+            r#type = jp.provider_type.as_str(),
+            "unknown provider type — skipping"
+        );
+        return None;
+    };
+
+    let api_key: crate::auth::Credential = match jp.api_key.as_ref() {
+        Some(k) => match secrets.resolve(k) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                tracing::error!(
+                    provider = name,
+                    error = %e,
+                    "failed to resolve API key — skipping provider"
+                );
+                return None;
+            }
+        },
+        None => crate::auth::Credential::new(String::new()),
+    };
+
+    if jp.models.is_empty() {
+        tracing::error!(
+            provider = name,
+            r#type = jp.provider_type.as_str(),
+            "provider has no `models` configured — skipping.  \
+             Dyson no longer ships hardcoded model defaults; specify \
+             at least one model id in the provider's `models` array."
+        );
+        return None;
+    }
+
+    Some(ProviderConfig {
+        provider_type,
+        models: jp.models,
+        api_key,
+        base_url: jp.base_url,
+    })
+}
+
 /// Parse named provider configurations into settings.
 pub(super) fn parse_providers(
     providers: Option<std::collections::HashMap<String, JsonProviderConfig>>,
     secrets: &SecretRegistry,
     settings: &mut Settings,
 ) {
-    let providers = match providers {
-        Some(p) => p,
-        None => return,
+    let Some(providers) = providers else {
+        return;
     };
 
     for (name, jp) in providers {
-        let provider_type = match crate::llm::registry::from_name(&jp.provider_type) {
-            Some(p) => p,
-            None => {
-                tracing::warn!(
-                    provider = name.as_str(),
-                    r#type = jp.provider_type.as_str(),
-                    "unknown provider type — skipping"
-                );
-                continue;
-            }
-        };
-
-        let api_key: crate::auth::Credential = match jp.api_key.as_ref() {
-            Some(k) => match secrets.resolve(k) {
-                Ok(resolved) => resolved,
-                Err(e) => {
-                    tracing::error!(
-                        provider = name.as_str(),
-                        error = %e,
-                        "failed to resolve API key — skipping provider"
-                    );
-                    continue;
-                }
-            },
-            None => crate::auth::Credential::new(String::new()),
-        };
-
-        if jp.models.is_empty() {
-            tracing::error!(
-                provider = name.as_str(),
-                r#type = jp.provider_type.as_str(),
-                "provider has no `models` configured — skipping.  \
-                 Dyson no longer ships hardcoded model defaults; specify \
-                 at least one model id in the provider's `models` array."
-            );
-            continue;
+        if let Some(config) = parse_single_provider(&name, jp, secrets) {
+            settings.providers.insert(name, config);
         }
-
-        settings.providers.insert(
-            name,
-            ProviderConfig {
-                provider_type,
-                models: jp.models,
-                api_key,
-                base_url: jp.base_url,
-            },
-        );
     }
 }
 

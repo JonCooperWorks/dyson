@@ -204,177 +204,174 @@ fn sanitize_tool_name(raw: &str) -> String {
     name
 }
 
-/// Build skills and, when `settings.cyber.enabled` is true, enforce the cyber
-/// registration boundary and return the set of explicitly loaded remote HTTP
-/// MCP tool names for the dispatch-time allowlist.
-pub async fn create_skills_with_cyber(
-    settings: &crate::config::Settings,
-    workspace: Option<&dyn crate::workspace::Workspace>,
-    sandbox: std::sync::Arc<dyn crate::sandbox::Sandbox>,
-    workspace_arc: Option<crate::workspace::WorkspaceHandle>,
-    registry: &crate::controller::ClientRegistry,
-) -> (Vec<Box<dyn Skill>>, std::collections::HashSet<String>) {
-    let cyber_mode = settings.cyber.enabled;
-    let mut skills: Vec<Box<dyn Skill>> = Vec::new();
-    let mut subagent_configs: Vec<crate::config::SubagentAgentConfig> = Vec::new();
-    let mut remote_http_mcp_tools: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-
-    // -- Phase A: Load non-subagent skills --
-
-    if cyber_mode {
-        // In cyber mode the built-in tool list is strictly fixed to read-only
-        // code-intelligence tools — ignore any config-pushed tool list, web
-        // search, image generation, or voice settings.
-        let cyber_builtins: Vec<String> = crate::cyber::CYBER_BUILTIN_TOOLS
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        skills.push(Box::new(builtin::BuiltinSkill::new_filtered(
+fn build_cyber_builtin_skills() -> Vec<Box<dyn Skill>> {
+    // In cyber mode the built-in tool list is strictly fixed to read-only
+    // code-intelligence tools — ignore any config-pushed tool list, web
+    // search, image generation, or voice settings.
+    let cyber_builtins: Vec<String> = crate::cyber::CYBER_BUILTIN_TOOLS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    vec![
+        Box::new(builtin::BuiltinSkill::new_filtered(
             None,
             None,
             None,
             None,
             &cyber_builtins,
-        )));
-        skills.push(Box::new(cyber::CyberSkill::new()));
-    }
+        )),
+        Box::new(cyber::CyberSkill::new()),
+    ]
+}
 
-    for config in &settings.skills {
-        match config {
-            crate::config::SkillConfig::Builtin(cfg) => {
-                if cyber_mode {
-                    continue;
-                }
-                let ig_provider = settings
-                    .agent
-                    .image_generation_provider
-                    .as_ref()
-                    .and_then(|name| settings.providers.get(name));
-                skills.push(Box::new(builtin::BuiltinSkill::new_filtered(
-                    settings.web_search.as_ref(),
-                    ig_provider,
-                    settings.agent.image_generation_model.as_deref(),
-                    crate::media::audio::VoiceClient::from_settings(settings),
-                    &cfg.tools,
-                )));
-            }
-            crate::config::SkillConfig::Mcp(cfg) => {
-                if cyber_mode
-                    && matches!(
-                        cfg.transport,
-                        crate::config::McpTransportConfig::Stdio { .. }
-                    )
-                {
-                    tracing::warn!(
-                        server = cfg.name,
-                        "cyber mode: refusing local stdio MCP server at skill registration"
-                    );
-                    continue;
-                }
-                // Hand the skill the LLM context so a connected MCP server
-                // can drive sampling/createMessage through dyson's model.
-                let mut mcp_skill = mcp::McpSkill::new(*cfg.clone())
-                    .with_sampling_context(settings.agent.clone(), workspace_arc.clone());
-                match mcp_skill.on_load().await {
-                    Ok(()) => {
-                        tracing::info!(
-                            server = cfg.name,
-                            tools = mcp_skill.tools().len(),
-                            "MCP skill loaded"
-                        );
-                        if cyber_mode {
-                            for tool in mcp_skill.tools() {
-                                let raw = tool.name();
-                                let sanitized = sanitize_tool_name(raw);
-                                if !crate::cyber::CYBER_FORBIDDEN_TOOLS.contains(&raw)
-                                    && !crate::cyber::CYBER_FORBIDDEN_TOOLS
-                                        .contains(&sanitized.as_str())
-                                    && !raw.starts_with("skill_")
-                                    && !sanitized.starts_with("skill_")
-                                {
-                                    remote_http_mcp_tools.insert(raw.to_owned());
-                                    remote_http_mcp_tools.insert(sanitized);
-                                }
-                            }
-                        }
-                        skills.push(Box::new(mcp_skill));
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            server = cfg.name,
-                            error = %e,
-                            "MCP skill failed to load — skipping"
-                        );
-                    }
-                }
-            }
-            crate::config::SkillConfig::Local(cfg) => {
-                if cyber_mode {
-                    tracing::warn!(
-                        name = cfg.name.as_str(),
-                        "cyber mode: refusing local skill at registration"
-                    );
-                    continue;
-                }
-                let path = std::path::Path::new(&cfg.path);
-                match local::LocalSkill::from_dir(path) {
-                    Ok(skill) => {
-                        tracing::info!(
-                            name = skill.name(),
-                            path = cfg.path.as_str(),
-                            "local skill loaded"
-                        );
-                        skills.push(Box::new(skill));
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            name = cfg.name.as_str(),
-                            error = %e,
-                            "local skill failed to load — skipping"
-                        );
-                    }
-                }
-            }
-            crate::config::SkillConfig::Subagent(cfg) => {
-                if cyber_mode {
-                    tracing::warn!("cyber mode: ignoring user-configured subagents");
-                    continue;
-                }
-                // Defer subagent construction to Phase B.
-                subagent_configs.extend(cfg.agents.clone());
-            }
+fn build_builtin_skill(
+    settings: &crate::config::Settings,
+    cfg: &crate::config::BuiltinSkillConfig,
+) -> Box<dyn Skill> {
+    let ig_provider = settings
+        .agent
+        .image_generation_provider
+        .as_ref()
+        .and_then(|name| settings.providers.get(name));
+    Box::new(builtin::BuiltinSkill::new_filtered(
+        settings.web_search.as_ref(),
+        ig_provider,
+        settings.agent.image_generation_model.as_deref(),
+        crate::media::audio::VoiceClient::from_settings(settings),
+        &cfg.tools,
+    ))
+}
+
+fn record_cyber_mcp_tools(
+    mcp_skill: &mcp::McpSkill,
+    remote_http_mcp_tools: &mut std::collections::HashSet<String>,
+) {
+    for tool in mcp_skill.tools() {
+        let raw = tool.name();
+        let sanitized = sanitize_tool_name(raw);
+        if !crate::cyber::CYBER_FORBIDDEN_TOOLS.contains(&raw)
+            && !crate::cyber::CYBER_FORBIDDEN_TOOLS.contains(&sanitized.as_str())
+            && !raw.starts_with("skill_")
+            && !sanitized.starts_with("skill_")
+        {
+            remote_http_mcp_tools.insert(raw.to_owned());
+            remote_http_mcp_tools.insert(sanitized);
         }
     }
+}
 
-    // Auto-discover skills from the workspace's skills/ directory.
-    // Disabled in cyber mode (no local/script skills).
+fn is_mcp_transport_permitted(cfg: &crate::config::McpConfig, cyber_mode: bool) -> bool {
+    if cyber_mode
+        && matches!(
+            cfg.transport,
+            crate::config::McpTransportConfig::Stdio { .. }
+        )
+    {
+        tracing::warn!(
+            server = cfg.name,
+            "cyber mode: refusing local stdio MCP server at skill registration"
+        );
+        return false;
+    }
+    true
+}
+
+async fn load_mcp_skill(
+    cfg: &crate::config::McpConfig,
+    settings: &crate::config::Settings,
+    workspace_arc: Option<crate::workspace::WorkspaceHandle>,
+    cyber_mode: bool,
+    remote_http_mcp_tools: &mut std::collections::HashSet<String>,
+) -> Option<Box<dyn Skill>> {
+    if !is_mcp_transport_permitted(cfg, cyber_mode) {
+        return None;
+    }
+    // Hand the skill the LLM context so a connected MCP server
+    // can drive sampling/createMessage through dyson's model.
+    let mut mcp_skill = mcp::McpSkill::new(cfg.clone())
+        .with_sampling_context(settings.agent.clone(), workspace_arc);
+    match mcp_skill.on_load().await {
+        Ok(()) => {
+            tracing::info!(
+                server = cfg.name,
+                tools = mcp_skill.tools().len(),
+                "MCP skill loaded"
+            );
+            if cyber_mode {
+                record_cyber_mcp_tools(&mcp_skill, remote_http_mcp_tools);
+            }
+            Some(Box::new(mcp_skill))
+        }
+        Err(e) => {
+            tracing::error!(
+                server = cfg.name,
+                error = %e,
+                "MCP skill failed to load — skipping"
+            );
+            None
+        }
+    }
+}
+
+fn load_local_skill(
+    cfg: &crate::config::LocalSkillConfig,
+    cyber_mode: bool,
+) -> Option<Box<dyn Skill>> {
+    if cyber_mode {
+        tracing::warn!(
+            name = cfg.name.as_str(),
+            "cyber mode: refusing local skill at registration"
+        );
+        return None;
+    }
+    let path = std::path::Path::new(&cfg.path);
+    match local::LocalSkill::from_dir(path) {
+        Ok(skill) => {
+            tracing::info!(
+                name = skill.name(),
+                path = cfg.path.as_str(),
+                "local skill loaded"
+            );
+            Some(Box::new(skill))
+        }
+        Err(e) => {
+            tracing::error!(
+                name = cfg.name.as_str(),
+                error = %e,
+                "local skill failed to load — skipping"
+            );
+            None
+        }
+    }
+}
+
+fn discover_workspace_skills(
+    workspace: &dyn crate::workspace::Workspace,
+    skills: &mut Vec<Box<dyn Skill>>,
+) {
     let mut skill_list: Vec<local::SkillListEntry> = Vec::new();
-
-    if !cyber_mode && let Some(ws) = workspace {
-        for dir in ws.skill_dirs() {
-            match local::LocalSkill::from_dir(&dir) {
-                Ok(skill) => {
-                    tracing::info!(
-                        name = skill.name(),
-                        path = %dir.display(),
-                        "workspace skill discovered"
-                    );
-                    skill_list.push(local::SkillListEntry {
-                        name: skill.name().to_string(),
-                        description: skill.skill_description().to_string(),
-                        slash_command: skill.slash_command().map(ToString::to_string),
-                        executable: skill.executable_tool_name().is_some(),
-                    });
-                    skills.push(Box::new(skill));
-                }
-                Err(e) => {
-                    tracing::error!(
-                        path = %dir.display(),
-                        error = %e,
-                        "workspace skill failed to load — skipping"
-                    );
-                }
+    for dir in workspace.skill_dirs() {
+        match local::LocalSkill::from_dir(&dir) {
+            Ok(skill) => {
+                tracing::info!(
+                    name = skill.name(),
+                    path = %dir.display(),
+                    "workspace skill discovered"
+                );
+                skill_list.push(local::SkillListEntry {
+                    name: skill.name().to_string(),
+                    description: skill.skill_description().to_string(),
+                    slash_command: skill.slash_command().map(ToString::to_string),
+                    executable: skill.executable_tool_name().is_some(),
+                });
+                skills.push(Box::new(skill));
+            }
+            Err(e) => {
+                tracing::error!(
+                    path = %dir.display(),
+                    error = %e,
+                    "workspace skill failed to load — skipping"
+                );
             }
         }
     }
@@ -383,8 +380,17 @@ pub async fn create_skills_with_cyber(
     if !skill_list.is_empty() {
         skills.push(Box::new(local::SkillListSkill::new(&skill_list)));
     }
+}
 
-    // -- Phase B: Construct subagent skill from loaded tools --
+fn build_subagent_skill(
+    settings: &crate::config::Settings,
+    sandbox: std::sync::Arc<dyn crate::sandbox::Sandbox>,
+    workspace_arc: Option<crate::workspace::WorkspaceHandle>,
+    registry: &crate::controller::ClientRegistry,
+    skills: &[Box<dyn Skill>],
+    subagent_configs: Vec<crate::config::SubagentAgentConfig>,
+) -> Option<Box<dyn Skill>> {
+    let cyber_mode = settings.cyber.enabled;
     let allowlist = if cyber_mode {
         Some(
             crate::cyber::CYBER_SUBAGENT_TOOLS
@@ -405,33 +411,109 @@ pub async fn create_skills_with_cyber(
         all_subagent_configs.retain(|c| allow.contains(&c.name));
     }
 
-    {
-        let parent_tools: Vec<std::sync::Arc<dyn crate::tool::Tool>> = skills
-            .iter()
-            .flat_map(|s| s.tools().iter().cloned())
-            .collect();
+    let parent_tools: Vec<std::sync::Arc<dyn crate::tool::Tool>> = skills
+        .iter()
+        .flat_map(|s| s.tools().iter().cloned())
+        .collect();
 
-        tracing::info!(
-            builtin_subagents = builtin_count,
-            user_subagents = all_subagent_configs.len().saturating_sub(builtin_count),
-            parent_tools = parent_tools.len(),
-            cyber_mode,
-            "constructing subagent skill"
-        );
+    tracing::info!(
+        builtin_subagents = builtin_count,
+        user_subagents = all_subagent_configs.len().saturating_sub(builtin_count),
+        parent_tools = parent_tools.len(),
+        cyber_mode,
+        "constructing subagent skill"
+    );
 
-        let subagent_skill = subagent::SubagentSkill::new(
-            &all_subagent_configs,
-            settings,
-            sandbox,
-            workspace_arc,
-            &parent_tools,
-            registry,
-            allowlist.as_ref(),
-        );
+    let subagent_skill = subagent::SubagentSkill::new(
+        &all_subagent_configs,
+        settings,
+        sandbox,
+        workspace_arc,
+        &parent_tools,
+        registry,
+        allowlist.as_ref(),
+    );
 
-        if !subagent_skill.tools().is_empty() {
-            skills.push(Box::new(subagent_skill));
+    if subagent_skill.tools().is_empty() {
+        None
+    } else {
+        Some(Box::new(subagent_skill))
+    }
+}
+
+/// Build skills and, when `settings.cyber.enabled` is true, enforce the cyber
+/// registration boundary and return the set of explicitly loaded remote HTTP
+/// MCP tool names for the dispatch-time allowlist.
+pub async fn create_skills_with_cyber(
+    settings: &crate::config::Settings,
+    workspace: Option<&dyn crate::workspace::Workspace>,
+    sandbox: std::sync::Arc<dyn crate::sandbox::Sandbox>,
+    workspace_arc: Option<crate::workspace::WorkspaceHandle>,
+    registry: &crate::controller::ClientRegistry,
+) -> (Vec<Box<dyn Skill>>, std::collections::HashSet<String>) {
+    let cyber_mode = settings.cyber.enabled;
+    let mut skills: Vec<Box<dyn Skill>> = if cyber_mode {
+        build_cyber_builtin_skills()
+    } else {
+        Vec::new()
+    };
+    let mut subagent_configs: Vec<crate::config::SubagentAgentConfig> = Vec::new();
+    let mut remote_http_mcp_tools: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    // -- Phase A: Load non-subagent skills --
+    for config in &settings.skills {
+        match config {
+            crate::config::SkillConfig::Builtin(cfg) => {
+                if !cyber_mode {
+                    skills.push(build_builtin_skill(settings, cfg));
+                }
+            }
+            crate::config::SkillConfig::Mcp(cfg) => {
+                if let Some(skill) = load_mcp_skill(
+                    cfg,
+                    settings,
+                    workspace_arc.clone(),
+                    cyber_mode,
+                    &mut remote_http_mcp_tools,
+                )
+                .await
+                {
+                    skills.push(skill);
+                }
+            }
+            crate::config::SkillConfig::Local(cfg) => {
+                if let Some(skill) = load_local_skill(cfg, cyber_mode) {
+                    skills.push(skill);
+                }
+            }
+            crate::config::SkillConfig::Subagent(cfg) => {
+                if cyber_mode {
+                    tracing::warn!("cyber mode: ignoring user-configured subagents");
+                    continue;
+                }
+                // Defer subagent construction to Phase B.
+                subagent_configs.extend(cfg.agents.clone());
+            }
         }
+    }
+
+    // Auto-discover skills from the workspace's skills/ directory.
+    // Disabled in cyber mode (no local/script skills).
+    if !cyber_mode && let Some(ws) = workspace {
+        discover_workspace_skills(ws, &mut skills);
+    }
+
+    // -- Phase B: Construct subagent skill from loaded tools --
+    if let Some(subagent_skill) = build_subagent_skill(
+        settings,
+        sandbox,
+        workspace_arc,
+        registry,
+        &skills,
+        subagent_configs,
+    ) {
+        skills.push(subagent_skill);
     }
 
     (skills, remote_http_mcp_tools)
