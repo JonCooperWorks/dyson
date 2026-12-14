@@ -137,8 +137,7 @@ pub(super) async fn run_agent_for_message(
     let result = run_telegram_turn(agent, &mut output, &settings, &text, attachments).await;
 
     if let Err(e) = result {
-        tracing::error!(error = %e, "agent run failed");
-        let _ = output.error(&e);
+        report_turn_error(&mut output, &e);
     }
 
     // Clear attribution so background dreams don't inherit a stale user.
@@ -159,6 +158,11 @@ pub(super) async fn run_agent_for_message(
         output.sent_message_ids(),
     )
     .await;
+}
+
+fn report_turn_error(output: &mut TelegramOutput, error: &dyson_core::error::DysonError) {
+    tracing::error!(error = %error, "agent run failed");
+    let _ = output.error(error);
 }
 
 /// Send a quick response (no tools, fast) when the agent is busy.

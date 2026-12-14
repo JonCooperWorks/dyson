@@ -210,23 +210,8 @@ impl FileStore {
         }
         let bytes_path = sub.join(format!("{id}.bin"));
         let meta_path = sub.join(format!("{id}.meta.json"));
-        match &entry.body {
-            FileBody::Memory(bytes) => {
-                if let Err(e) = std::fs::write(&bytes_path, bytes) {
-                    tracing::warn!(error = %e, id, "failed to persist file bytes");
-                    return None;
-                }
-            }
-            FileBody::Disk { path, .. } => {
-                if let Err(e) = std::fs::hard_link(path, &bytes_path) {
-                    tracing::debug!(
-                        error = %e,
-                        id,
-                        "could not hard-link large file into store; streaming from source path"
-                    );
-                    return None;
-                }
-            }
+        if !write_file_body(&bytes_path, id, &entry.body) {
+            return None;
         }
         let meta = serde_json::json!({
             "mime": entry.mime,
@@ -238,6 +223,28 @@ impl FileStore {
         }
         Some(bytes_path)
     }
+}
+
+fn write_file_body(bytes_path: &std::path::Path, id: &str, body: &FileBody) -> bool {
+    match body {
+        FileBody::Memory(bytes) => {
+            if let Err(e) = std::fs::write(bytes_path, bytes) {
+                tracing::warn!(error = %e, id, "failed to persist file bytes");
+                return false;
+            }
+        }
+        FileBody::Disk { path, .. } => {
+            if let Err(e) = std::fs::hard_link(path, bytes_path) {
+                tracing::debug!(
+                    error = %e,
+                    id,
+                    "could not hard-link large file into store; streaming from source path"
+                );
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Highest `f<N>` id ever persisted under `{data_dir}/files/` so the
@@ -328,11 +335,24 @@ impl ArtefactStore {
             tracing::warn!(error = %e, id, "failed to persist artefact body");
             return;
         }
+        Self::persist_artefact_metadata(&meta_path, id, entry);
+    }
+
+    fn persist_artefact_metadata(meta_path: &std::path::Path, id: &str, entry: &ArtefactEntry) {
+        let Some(serialised) = Self::serialize_artefact_metadata(id, entry) else {
+            return;
+        };
+        if let Err(e) = std::fs::write(meta_path, serialised) {
+            tracing::warn!(error = %e, id, "failed to persist artefact metadata");
+        }
+    }
+
+    fn serialize_artefact_metadata(id: &str, entry: &ArtefactEntry) -> Option<String> {
         let kind_str = match serde_json::to_value(entry.kind) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(error = %e, id, "failed to serialise artefact kind — skipping meta");
-                return;
+                return None;
             }
         };
         let meta = serde_json::json!({
@@ -347,15 +367,12 @@ impl ArtefactStore {
         // Bail rather than write an empty meta file: an empty
         // `<id>.meta.json` makes the artefact unloadable and would
         // mask the real failure on the next list call.
-        let serialised = match serde_json::to_string_pretty(&meta) {
-            Ok(s) => s,
+        match serde_json::to_string_pretty(&meta) {
+            Ok(s) => Some(s),
             Err(e) => {
                 tracing::warn!(error = %e, id, "failed to serialise artefact metadata — skipping write");
-                return;
+                None
             }
-        };
-        if let Err(e) = std::fs::write(&meta_path, serialised) {
-            tracing::warn!(error = %e, id, "failed to persist artefact metadata");
         }
     }
 

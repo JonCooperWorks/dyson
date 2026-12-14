@@ -316,15 +316,9 @@ pub(super) async fn dispatch_api(
         (&Method::POST, ["harnesses", id, "check"]) => check_harness(req, &cyber, id).await,
 
         // ─── runs ─────────────────────────────────────────────────────
-        (&Method::GET, ["runs"]) => list_runs(&cyber, &who, &query),
-        (&Method::POST, ["runs"]) => start_run(req, &cyber, &who).await,
-        (&Method::GET, ["runs", id]) => get_run(&cyber, &who, id),
-        (&Method::GET, ["runs", id, "output"]) => run_output(&cyber, id, &query),
-        (&Method::GET, ["runs", id, "files"]) => run_files(&cyber, id),
-        (&Method::GET, ["runs", id, "file", path_segs @ ..]) if !path_segs.is_empty() => {
-            run_file(&cyber, id, path_segs)
+        (_, ["runs", run_rest @ ..]) => {
+            dispatch_runs_api(req, &cyber, &who, method, run_rest, &query).await
         }
-        (&Method::POST, ["runs", id, "cancel"]) => cancel_run(req, &cyber, &who, id).await,
 
         // ─── terminals ────────────────────────────────────────────────
         (&Method::GET, ["terminals"]) => json_ok(&cyber.terminals.list()),
@@ -341,43 +335,8 @@ pub(super) async fn dispatch_api(
         }
 
         // ─── investigations & ledger (operator only) ──────────────────
-        (&Method::GET, ["investigations"]) => list_investigations(&cyber, &who).await,
-        (&Method::POST, ["investigations"]) => create_investigation(req, &cyber, &who).await,
-        (&Method::GET, ["investigations", id]) => show_investigation(&cyber, &who, id).await,
-        (&Method::DELETE, ["investigations", id]) => {
-            delete_investigation(req, &cyber, &who, id).await
-        }
-        (&Method::GET, ["investigations", id, "events"]) => {
-            list_events(&cyber, &who, id, &query).await
-        }
-        (&Method::POST, ["investigations", id, "events"]) => {
-            post_event(req, &cyber, &who, id).await
-        }
-        (&Method::GET, ["investigations", id, "events", event_id]) => {
-            get_event(&cyber, &who, id, event_id).await
-        }
-        (&Method::GET, ["investigations", id, "threads", event_id]) => {
-            get_thread(&cyber, &who, id, event_id, &query).await
-        }
-        (&Method::GET, ["investigations", id, "findings"]) => list_findings(&cyber, &who, id).await,
-        (&Method::GET, ["investigations", id, "targets"]) => list_targets(&cyber, &who, id).await,
-        (&Method::GET, ["investigations", id, "targets", target_id]) => {
-            get_target(&cyber, &who, id, target_id).await
-        }
-        (&Method::GET, ["investigations", id, "tool-calls", event_id, "native"]) => {
-            get_native_call(&cyber, &who, id, event_id).await
-        }
-        (&Method::GET, ["investigations", id, "attachments"]) => {
-            list_attachments(&cyber, &who, id).await
-        }
-        (&Method::GET, ["investigations", id, "run-requests"]) => {
-            list_run_requests(&cyber, &who, id).await
-        }
-        (&Method::POST, ["investigations", id, "run-requests", event_id, "approve"]) => {
-            approve_run_request(req, &cyber, &who, id, event_id).await
-        }
-        (&Method::POST, ["investigations", id, "run-requests", event_id, "reject"]) => {
-            reject_run_request(req, &cyber, &who, id, event_id).await
+        (_, ["investigations", inv_rest @ ..]) => {
+            dispatch_investigations_api(req, &cyber, &who, method, inv_rest, &query).await
         }
         (&Method::GET, ["ledger", "search"]) => search_ledger(&cyber, &who, &query).await,
         (&Method::GET, ["ledger", "status"]) => ledger_status(&cyber, &who).await,
@@ -386,6 +345,65 @@ pub(super) async fn dispatch_api(
         _ => not_found(),
     };
     with_no_store(resp)
+}
+
+async fn dispatch_runs_api(
+    req: Request<hyper::body::Incoming>,
+    cyber: &CyberRuntime,
+    who: &Who,
+    method: &Method,
+    rest: &[&str],
+    query: &str,
+) -> Resp {
+    match (method, rest) {
+        (&Method::GET, []) => list_runs(cyber, who, query),
+        (&Method::POST, []) => start_run(req, cyber, who).await,
+        (&Method::GET, [id]) => get_run(cyber, who, id),
+        (&Method::GET, [id, "output"]) => run_output(cyber, id, query),
+        (&Method::GET, [id, "files"]) => run_files(cyber, id),
+        (&Method::GET, [id, "file", path_segs @ ..]) if !path_segs.is_empty() => {
+            run_file(cyber, id, path_segs)
+        }
+        (&Method::POST, [id, "cancel"]) => cancel_run(req, cyber, who, id).await,
+        _ => not_found(),
+    }
+}
+
+async fn dispatch_investigations_api(
+    req: Request<hyper::body::Incoming>,
+    cyber: &CyberRuntime,
+    who: &Who,
+    method: &Method,
+    rest: &[&str],
+    query: &str,
+) -> Resp {
+    match (method, rest) {
+        (&Method::GET, []) => list_investigations(cyber, who).await,
+        (&Method::POST, []) => create_investigation(req, cyber, who).await,
+        (&Method::GET, [id]) => show_investigation(cyber, who, id).await,
+        (&Method::DELETE, [id]) => delete_investigation(req, cyber, who, id).await,
+        (&Method::GET, [id, "events"]) => list_events(cyber, who, id, query).await,
+        (&Method::POST, [id, "events"]) => post_event(req, cyber, who, id).await,
+        (&Method::GET, [id, "events", event_id]) => get_event(cyber, who, id, event_id).await,
+        (&Method::GET, [id, "threads", event_id]) => {
+            get_thread(cyber, who, id, event_id, query).await
+        }
+        (&Method::GET, [id, "findings"]) => list_findings(cyber, who, id).await,
+        (&Method::GET, [id, "targets"]) => list_targets(cyber, who, id).await,
+        (&Method::GET, [id, "targets", target_id]) => get_target(cyber, who, id, target_id).await,
+        (&Method::GET, [id, "tool-calls", event_id, "native"]) => {
+            get_native_call(cyber, who, id, event_id).await
+        }
+        (&Method::GET, [id, "attachments"]) => list_attachments(cyber, who, id).await,
+        (&Method::GET, [id, "run-requests"]) => list_run_requests(cyber, who, id).await,
+        (&Method::POST, [id, "run-requests", event_id, "approve"]) => {
+            approve_run_request(req, cyber, who, id, event_id).await
+        }
+        (&Method::POST, [id, "run-requests", event_id, "reject"]) => {
+            reject_run_request(req, cyber, who, id, event_id).await
+        }
+        _ => not_found(),
+    }
 }
 
 // ===========================================================================

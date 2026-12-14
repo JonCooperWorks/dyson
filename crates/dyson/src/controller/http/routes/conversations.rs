@@ -258,17 +258,21 @@ async fn rotate_previous_chat(state: &HttpState, id: &str) -> Result<(), &'stati
         titles.remove(id);
     }
     if let Some(history) = state.history.as_ref() {
-        if let Err(error) = history.rotate(id) {
-            tracing::warn!(error = %error, chat_id = %id, "failed to rotate previous chat");
-        }
-        if let Err(error) = history.remove_title(id) {
-            tracing::warn!(error = %error, chat_id = %id, "failed to remove previous chat title");
-        }
-        if let Err(error) = history.save(id, &[]) {
-            tracing::warn!(error = %error, chat_id = %id, "failed to seed empty chat after rotate");
-        }
+        rotate_chat_history(history.as_ref(), id);
     }
     Ok(())
+}
+
+fn rotate_chat_history(history: &dyn dyson_persistence::ChatHistory, id: &str) {
+    if let Err(error) = history.rotate(id) {
+        tracing::warn!(error = %error, chat_id = %id, "failed to rotate previous chat");
+    }
+    if let Err(error) = history.remove_title(id) {
+        tracing::warn!(error = %error, chat_id = %id, "failed to remove previous chat title");
+    }
+    if let Err(error) = history.save(id, &[]) {
+        tracing::warn!(error = %error, chat_id = %id, "failed to seed empty chat after rotate");
+    }
 }
 
 async fn insert_new_chat(state: &HttpState, id: String, title: String) -> Resp {
@@ -674,22 +678,31 @@ pub(super) async fn delete(state: &HttpState, id: &str) -> Resp {
         None => true,
     };
 
-    let mut preserved = false;
-    if let Some(h) = state.history.as_ref() {
-        let disk_empty = h.load(id).map(|m| m.is_empty()).unwrap_or(true);
-        if in_memory_empty && disk_empty {
-            if let Err(e) = h.remove(id) {
-                tracing::warn!(error = %e, chat_id = %id, "failed to remove empty chat");
-            }
-        } else {
-            if let Err(e) = h.rotate(id) {
-                tracing::warn!(error = %e, chat_id = %id, "failed to rotate deleted chat");
-            }
-            preserved = true;
-        }
-    }
+    let preserved = state
+        .history
+        .as_deref()
+        .is_some_and(|h| archive_or_remove_history(h, id, in_memory_empty));
 
     json_ok(&serde_json::json!({ "ok": true, "deleted": true, "preserved": preserved }))
+}
+
+fn archive_or_remove_history(
+    history: &dyn dyson_persistence::ChatHistory,
+    id: &str,
+    in_memory_empty: bool,
+) -> bool {
+    let disk_empty = history.load(id).map(|m| m.is_empty()).unwrap_or(true);
+    if in_memory_empty && disk_empty {
+        if let Err(e) = history.remove(id) {
+            tracing::warn!(error = %e, chat_id = %id, "failed to remove empty chat");
+        }
+        false
+    } else {
+        if let Err(e) = history.rotate(id) {
+            tracing::warn!(error = %e, chat_id = %id, "failed to rotate deleted chat");
+        }
+        true
+    }
 }
 
 pub(super) async fn cancel(state: &HttpState, id: &str) -> Resp {

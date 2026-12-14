@@ -170,114 +170,131 @@ impl HttpController {
                 return None;
             }
         };
-        let auth_config = match raw.auth {
-            Some(a) => a,
-            None => {
-                // Loopback gets the break: a single trusted operator is
-                // the loopback threat model, so unset `auth` defaults to
-                // DangerousNoAuth.  Any other bind must name a mechanism
-                // — otherwise we'd be silently exposing an
-                // unauthenticated endpoint.
-                if is_loopback_bind(&raw.bind) {
-                    HttpAuthConfig::DangerousNoAuth
-                } else {
-                    tracing::error!(
-                        bind = %raw.bind,
-                        "http controller: non-loopback bind requires an explicit `auth` field \
-                         (use {{\"type\":\"dangerous_no_auth\"}} to run unauthenticated, or \
-                         {{\"type\":\"bearer\",\"hash\":\"$argon2id$...\"}} to require a token)"
-                    );
-                    return None;
-                }
-            }
-        };
-
-        // TLS / dangerous-no-tls gate.  A non-loopback bind without
-        // either an ACME `tls` block or an explicit `dangerous_no_tls`
-        // flag refuses to start: plain HTTP on a public address would
-        // expose bearer / OIDC tokens in flight, and we treat that as
-        // a config bug, not a runtime warning.  Loopback binds skip
-        // the gate — the OS already isolates the port.
-        if !is_loopback_bind(&raw.bind) && raw.tls.is_none() && !raw.dangerous_no_tls {
-            tracing::error!(
-                bind = %raw.bind,
-                "http controller: non-loopback bind requires either a `tls` block (Let's \
-                 Encrypt domain + contact_email) or `dangerous_no_tls: true`.  Plain HTTP on \
-                 a public address exposes auth tokens in flight."
-            );
-            return None;
-        }
-        if raw.tls.is_some() && raw.dangerous_no_tls {
-            tracing::error!(
-                "http controller: `tls` and `dangerous_no_tls` are mutually exclusive — pick one"
-            );
-            return None;
-        }
-        // Mint the unforgeable bypass guard iff the operator asked
-        // for plain HTTP on a non-loopback bind.  Loopback + no-tls
-        // does NOT mint the guard: that path is implicit and the OS
-        // isolates the port, so there's nothing to attest.
-        let tls_bypass = if raw.dangerous_no_tls && !is_loopback_bind(&raw.bind) {
-            Some(TlsBypassGuard::for_operator_dangerous_no_tls_config())
-        } else {
-            None
-        };
-        let managed = matches!(&auth_config, HttpAuthConfig::Swarm { .. });
-        let init = match auth_config {
-            HttpAuthConfig::DangerousNoAuth => AuthInit::Ready {
-                auth: Arc::new(DangerousNoAuth),
-                mode: AuthMode::None,
-            },
-            HttpAuthConfig::Bearer { hash } | HttpAuthConfig::Swarm { hash } => {
-                if hash.is_empty() {
-                    tracing::error!("http controller: bearer auth configured with empty hash");
-                    return None;
-                }
-                match HashedBearerAuth::from_phc(hash) {
-                    Ok(a) => AuthInit::Ready {
-                        auth: Arc::new(a),
-                        mode: if managed {
-                            AuthMode::SwarmBearer
-                        } else {
-                            AuthMode::Bearer
-                        },
-                    },
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            "http controller: bearer hash is not a valid argon2 PHC string \
-                             (generate one with `dyson hash-bearer <plaintext>`)"
-                        );
-                        return None;
-                    }
-                }
-            }
-            HttpAuthConfig::Oidc {
-                issuer,
-                audience,
-                required_scopes,
-                allowed_sub,
-            } => {
-                if issuer.is_empty() || audience.is_empty() {
-                    tracing::error!(
-                        "http controller: oidc auth requires non-empty issuer and audience"
-                    );
-                    return None;
-                }
-                AuthInit::PendingOidc {
-                    issuer,
-                    audience,
-                    required_scopes,
-                    allowed_sub,
-                }
-            }
-        };
+        let auth_config = resolve_http_auth_config(raw.auth, &raw.bind)?;
+        let tls_bypass = validate_tls_config(&raw.bind, raw.tls.is_some(), raw.dangerous_no_tls)?;
+        let init = build_auth_init(auth_config)?;
         Some(Self {
             bind: raw.bind,
             init,
             tls: raw.tls,
             tls_bypass,
         })
+    }
+}
+
+fn resolve_http_auth_config(auth: Option<HttpAuthConfig>, bind: &str) -> Option<HttpAuthConfig> {
+    if let Some(a) = auth {
+        return Some(a);
+    }
+    // Loopback gets the break: a single trusted operator is
+    // the loopback threat model, so unset `auth` defaults to
+    // DangerousNoAuth.  Any other bind must name a mechanism
+    // — otherwise we'd be silently exposing an
+    // unauthenticated endpoint.
+    if is_loopback_bind(bind) {
+        return Some(HttpAuthConfig::DangerousNoAuth);
+    }
+    tracing::error!(
+        bind = %bind,
+        "http controller: non-loopback bind requires an explicit `auth` field \
+         (use {{\"type\":\"dangerous_no_auth\"}} to run unauthenticated, or \
+         {{\"type\":\"bearer\",\"hash\":\"$argon2id$...\"}} to require a token)"
+    );
+    None
+}
+
+fn validate_tls_config(
+    bind: &str,
+    has_tls: bool,
+    dangerous_no_tls: bool,
+) -> Option<Option<TlsBypassGuard>> {
+    // TLS / dangerous-no-tls gate.  A non-loopback bind without
+    // either an ACME `tls` block or an explicit `dangerous_no_tls`
+    // flag refuses to start: plain HTTP on a public address would
+    // expose bearer / OIDC tokens in flight, and we treat that as
+    // a config bug, not a runtime warning.  Loopback binds skip
+    // the gate — the OS already isolates the port.
+    if !is_loopback_bind(bind) && !has_tls && !dangerous_no_tls {
+        tracing::error!(
+            bind = %bind,
+            "http controller: non-loopback bind requires either a `tls` block (Let's \
+             Encrypt domain + contact_email) or `dangerous_no_tls: true`.  Plain HTTP on \
+             a public address exposes auth tokens in flight."
+        );
+        return None;
+    }
+    if has_tls && dangerous_no_tls {
+        tracing::error!(
+            "http controller: `tls` and `dangerous_no_tls` are mutually exclusive — pick one"
+        );
+        return None;
+    }
+    // Mint the unforgeable bypass guard iff the operator asked
+    // for plain HTTP on a non-loopback bind.  Loopback + no-tls
+    // does NOT mint the guard: that path is implicit and the OS
+    // isolates the port, so there's nothing to attest.
+    let tls_bypass = if dangerous_no_tls && !is_loopback_bind(bind) {
+        Some(TlsBypassGuard::for_operator_dangerous_no_tls_config())
+    } else {
+        None
+    };
+    Some(tls_bypass)
+}
+
+fn build_auth_init(auth_config: HttpAuthConfig) -> Option<AuthInit> {
+    let managed = matches!(&auth_config, HttpAuthConfig::Swarm { .. });
+    match auth_config {
+        HttpAuthConfig::DangerousNoAuth => Some(AuthInit::Ready {
+            auth: Arc::new(DangerousNoAuth),
+            mode: AuthMode::None,
+        }),
+        HttpAuthConfig::Bearer { hash } | HttpAuthConfig::Swarm { hash } => {
+            build_bearer_auth_init(hash, managed)
+        }
+        HttpAuthConfig::Oidc {
+            issuer,
+            audience,
+            required_scopes,
+            allowed_sub,
+        } => {
+            if issuer.is_empty() || audience.is_empty() {
+                tracing::error!(
+                    "http controller: oidc auth requires non-empty issuer and audience"
+                );
+                return None;
+            }
+            Some(AuthInit::PendingOidc {
+                issuer,
+                audience,
+                required_scopes,
+                allowed_sub,
+            })
+        }
+    }
+}
+
+fn build_bearer_auth_init(hash: String, managed: bool) -> Option<AuthInit> {
+    if hash.is_empty() {
+        tracing::error!("http controller: bearer auth configured with empty hash");
+        return None;
+    }
+    match HashedBearerAuth::from_phc(hash) {
+        Ok(a) => Some(AuthInit::Ready {
+            auth: Arc::new(a),
+            mode: if managed {
+                AuthMode::SwarmBearer
+            } else {
+                AuthMode::Bearer
+            },
+        }),
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "http controller: bearer hash is not a valid argon2 PHC string \
+                 (generate one with `dyson hash-bearer <plaintext>`)"
+            );
+            None
+        }
     }
 }
 

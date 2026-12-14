@@ -373,21 +373,25 @@ impl ActivityRegistry {
                 return;
             }
         };
-        use std::io::Write;
-        let mut f = match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::warn!(error = %e, path = %path.display(), "failed to open activity.jsonl");
-                return;
-            }
-        };
-        if let Err(e) = writeln!(f, "{line}") {
-            tracing::warn!(error = %e, path = %path.display(), "failed to append activity line");
+        append_activity_jsonl(&path, &line);
+    }
+}
+
+fn append_activity_jsonl(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let mut f = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "failed to open activity.jsonl");
+            return;
         }
+    };
+    if let Err(e) = writeln!(f, "{line}") {
+        tracing::warn!(error = %e, path = %path.display(), "failed to append activity line");
     }
 }
 

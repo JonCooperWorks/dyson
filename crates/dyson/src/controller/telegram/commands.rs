@@ -78,17 +78,7 @@ pub(super) async fn handle_per_chat_command(
 
     // Snapshot state from the agent while we still own it (no lock needed).
     let agent = guard.agent.as_ref().expect("still held");
-    let (snapshot_msgs, snapshot_prompt, snapshot_config) = match &result {
-        crate::controller::CommandResult::Compacted => {
-            (Some(agent.messages().to_vec()), None, None)
-        }
-        crate::controller::CommandResult::ModelSwitched { .. } => (
-            None,
-            Some(agent.system_prompt().to_string()),
-            Some(agent.config().clone()),
-        ),
-        _ => (None, None, None),
-    };
+    let snapshot = CommandAgentSnapshot::from_result(agent, &result);
 
     // Put the agent back and update provider/model if changed.
     {
@@ -99,34 +89,89 @@ pub(super) async fn handle_per_chat_command(
         ca.model = model;
     }
 
+    apply_per_chat_command_effects(entry, chat_store, chat_id, &result, snapshot).await;
+
+    render_command_result_telegram(bot, chat_id, &result).await;
+}
+
+struct CommandAgentSnapshot {
+    messages: Option<Vec<dyson_core::message::Message>>,
+    system_prompt: Option<String>,
+    config: Option<crate::llm::CompletionConfig>,
+}
+
+impl CommandAgentSnapshot {
+    fn from_result(agent: &crate::agent::Agent, result: &crate::controller::CommandResult) -> Self {
+        match result {
+            crate::controller::CommandResult::Compacted => Self {
+                messages: Some(agent.messages().to_vec()),
+                system_prompt: None,
+                config: None,
+            },
+            crate::controller::CommandResult::ModelSwitched { .. } => Self {
+                messages: None,
+                system_prompt: Some(agent.system_prompt().to_string()),
+                config: Some(agent.config().clone()),
+            },
+            _ => Self {
+                messages: None,
+                system_prompt: None,
+                config: None,
+            },
+        }
+    }
+}
+
+async fn apply_per_chat_command_effects(
+    entry: &ChatEntry,
+    chat_store: &dyn dyson_persistence::ChatHistory,
+    chat_id: ChatId,
+    result: &crate::controller::CommandResult,
+    snapshot: CommandAgentSnapshot,
+) {
     // Side effects that need entry/chat_store access.
-    match &result {
+    match result {
         crate::controller::CommandResult::Cleared => {
-            *entry.messages_snapshot.write().await = Vec::new();
-            entry.message_id_map.write().await.clear();
-            let _ = chat_store.rotate(&chat_id.0.to_string());
-            tracing::info!(chat_id = chat_id.0, "conversation rotated and cleared");
+            apply_cleared_effects(entry, chat_store, chat_id).await;
         }
         crate::controller::CommandResult::Compacted => {
-            let msgs = snapshot_msgs.expect("set above for Compacted");
-            if let Err(e) = chat_store.save(&chat_id.0.to_string(), &msgs) {
-                tracing::error!(error = %e, "failed to save chat history");
-            }
-            *entry.messages_snapshot.write().await = msgs;
-            tracing::info!(chat_id = chat_id.0, "conversation compacted");
+            let msgs = snapshot.messages.expect("set above for Compacted");
+            apply_compacted_effects(entry, chat_store, chat_id, msgs).await;
         }
         crate::controller::CommandResult::ModelSwitched { .. } => {
-            if let Some(prompt) = snapshot_prompt {
+            if let Some(prompt) = snapshot.system_prompt {
                 *entry.system_prompt.write().await = prompt;
             }
-            if let Some(config) = snapshot_config {
+            if let Some(config) = snapshot.config {
                 *entry.config.write().await = config;
             }
         }
         _ => {}
     }
+}
 
-    render_command_result_telegram(bot, chat_id, &result).await;
+async fn apply_cleared_effects(
+    entry: &ChatEntry,
+    chat_store: &dyn dyson_persistence::ChatHistory,
+    chat_id: ChatId,
+) {
+    *entry.messages_snapshot.write().await = Vec::new();
+    entry.message_id_map.write().await.clear();
+    let _ = chat_store.rotate(&chat_id.0.to_string());
+    tracing::info!(chat_id = chat_id.0, "conversation rotated and cleared");
+}
+
+async fn apply_compacted_effects(
+    entry: &ChatEntry,
+    chat_store: &dyn dyson_persistence::ChatHistory,
+    chat_id: ChatId,
+    msgs: Vec<dyson_core::message::Message>,
+) {
+    if let Err(e) = chat_store.save(&chat_id.0.to_string(), &msgs) {
+        tracing::error!(error = %e, "failed to save chat history");
+    }
+    *entry.messages_snapshot.write().await = msgs;
+    tracing::info!(chat_id = chat_id.0, "conversation compacted");
 }
 
 /// Handle instant commands that don't need the agent lock.
@@ -144,26 +189,7 @@ pub(super) async fn handle_instant_command(
     chat_store: &Arc<dyn dyson_persistence::ChatHistory>,
 ) -> bool {
     // Telegram-only commands not in the shared dispatcher.
-    if text == "/memory" {
-        let _ = bot.send_message(chat_id, "Usage: /memory <note>").await;
-        return true;
-    }
-    if let Some(note) = text.strip_prefix("/memory ") {
-        let note = note.trim();
-        if note.is_empty() {
-            let _ = bot.send_message(chat_id, "Usage: /memory <note>").await;
-            return true;
-        }
-        match save_memory_note(settings, note) {
-            Ok(()) => {
-                let _ = bot.send_message(chat_id, "Saved to memory.").await;
-                tracing::info!(chat_id = chat_id.0, "memory note saved");
-            }
-            Err(e) => {
-                let _ = bot.send_message(chat_id, &format!("Error: {e}")).await;
-                tracing::error!(error = %e, "failed to save memory note");
-            }
-        }
+    if handle_memory_command(bot, text, chat_id, settings).await {
         return true;
     }
 
@@ -186,33 +212,7 @@ pub(super) async fn handle_instant_command(
     // response back to the originating Telegram chat via the on_complete
     // callback — both as a visible message and as an appended turn in the
     // chat's persisted conversation history so the next user turn sees it.
-    let bot_clone = bot.clone();
-    let agents_clone = Arc::clone(agents);
-    let store_clone = Arc::clone(chat_store);
-    let origin_chat = chat_id;
-    let on_complete: crate::controller::BackgroundCompletion =
-        std::sync::Arc::new(move |id, result| {
-            let bot = bot_clone.clone();
-            let agents = Arc::clone(&agents_clone);
-            let store = Arc::clone(&store_clone);
-            tokio::spawn(async move {
-                let formatted = crate::controller::format_background_result(id, &result);
-                for part in super::formatting::split_for_telegram(&formatted) {
-                    let _ = bot.send_message(origin_chat, &part).await;
-                }
-                if let Err(e) =
-                    append_background_result_to_chat(&agents, &*store, origin_chat, id, &result)
-                        .await
-                {
-                    tracing::warn!(
-                        chat_id = origin_chat.0,
-                        agent_id = id,
-                        error = %e,
-                        "failed to append background result to chat history",
-                    );
-                }
-            });
-        });
+    let on_complete = build_background_completion(bot, agents, chat_store, chat_id);
     let result = crate::controller::execute_lockfree_command(
         text,
         settings,
@@ -226,6 +226,69 @@ pub(super) async fn handle_instant_command(
     }
     render_command_result_telegram(bot, chat_id, &result).await;
     true
+}
+
+async fn handle_memory_command(
+    bot: &BotApi,
+    text: &str,
+    chat_id: ChatId,
+    settings: &Settings,
+) -> bool {
+    if text == "/memory" {
+        let _ = bot.send_message(chat_id, "Usage: /memory <note>").await;
+        return true;
+    }
+    let Some(note) = text.strip_prefix("/memory ") else {
+        return false;
+    };
+    let note = note.trim();
+    if note.is_empty() {
+        let _ = bot.send_message(chat_id, "Usage: /memory <note>").await;
+        return true;
+    }
+    match save_memory_note(settings, note) {
+        Ok(()) => {
+            let _ = bot.send_message(chat_id, "Saved to memory.").await;
+            tracing::info!(chat_id = chat_id.0, "memory note saved");
+        }
+        Err(e) => {
+            let _ = bot.send_message(chat_id, &format!("Error: {e}")).await;
+            tracing::error!(error = %e, "failed to save memory note");
+        }
+    }
+    true
+}
+
+fn build_background_completion(
+    bot: &BotApi,
+    agents: &Arc<tokio::sync::RwLock<HashMap<i64, Arc<ChatEntry>>>>,
+    chat_store: &Arc<dyn dyson_persistence::ChatHistory>,
+    origin_chat: ChatId,
+) -> crate::controller::BackgroundCompletion {
+    let bot_clone = bot.clone();
+    let agents_clone = Arc::clone(agents);
+    let store_clone = Arc::clone(chat_store);
+    std::sync::Arc::new(move |id, result| {
+        let bot = bot_clone.clone();
+        let agents = Arc::clone(&agents_clone);
+        let store = Arc::clone(&store_clone);
+        tokio::spawn(async move {
+            let formatted = crate::controller::format_background_result(id, &result);
+            for part in super::formatting::split_for_telegram(&formatted) {
+                let _ = bot.send_message(origin_chat, &part).await;
+            }
+            if let Err(e) =
+                append_background_result_to_chat(&agents, &*store, origin_chat, id, &result).await
+            {
+                tracing::warn!(
+                    chat_id = origin_chat.0,
+                    agent_id = id,
+                    error = %e,
+                    "failed to append background result to chat history",
+                );
+            }
+        });
+    })
 }
 
 /// Append a finished background agent's result to the originating chat.

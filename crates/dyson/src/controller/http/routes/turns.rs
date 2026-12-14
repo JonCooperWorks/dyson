@@ -203,20 +203,10 @@ async fn clear_chat(state: &HttpState, handle: &ChatHandle, id: &str) -> Resp {
         titles.remove(id);
     }
     handle.set_title(PLACEHOLDER_TITLE.to_string());
-    if let Some(history) = state.history.as_ref() {
-        if let Err(error) = crate::agent::continuation::RunCheckpoint::cancel(history.as_ref(), id)
-        {
-            return bad_request(&error.sanitized_message());
-        }
-        if let Err(error) = history.rotate(id) {
-            tracing::warn!(error = %error, chat_id = %id, "failed to rotate chat history");
-        }
-        if let Err(error) = history.remove_title(id) {
-            tracing::warn!(error = %error, chat_id = %id, "failed to remove chat title");
-        }
-        if let Err(error) = history.save(id, &[]) {
-            tracing::warn!(error = %error, chat_id = %id, "failed to seed empty chat after rotate");
-        }
+    if let Some(history) = state.history.as_ref()
+        && let Err(error) = clear_chat_history(history.as_ref(), id)
+    {
+        return bad_request(&error.sanitized_message());
     }
     handle.clear_queued().await;
     handle.emit(SseEvent::Title {
@@ -225,6 +215,23 @@ async fn clear_chat(state: &HttpState, handle: &ChatHandle, id: &str) -> Resp {
     handle.emit(SseEvent::Done);
     handle.reset_replay();
     json_ok(&serde_json::json!({ "ok": true, "cleared": true }))
+}
+
+fn clear_chat_history(
+    history: &dyn dyson_persistence::ChatHistory,
+    id: &str,
+) -> dyson_core::error::Result<()> {
+    crate::agent::continuation::RunCheckpoint::cancel(history, id)?;
+    if let Err(error) = history.rotate(id) {
+        tracing::warn!(error = %error, chat_id = %id, "failed to rotate chat history");
+    }
+    if let Err(error) = history.remove_title(id) {
+        tracing::warn!(error = %error, chat_id = %id, "failed to remove chat title");
+    }
+    if let Err(error) = history.save(id, &[]) {
+        tracing::warn!(error = %error, chat_id = %id, "failed to seed empty chat after rotate");
+    }
+    Ok(())
 }
 
 async fn enqueue_turn(handle: &ChatHandle, body: TurnBody) -> Resp {
@@ -336,17 +343,12 @@ pub(super) async fn resume_with_caller(
     dispatch(body, state, id, Some(resume), who).await
 }
 
-async fn dispatch(
-    body: TurnBody,
-    state: Arc<HttpState>,
+fn check_cyber_resume_approval(
+    state: &HttpState,
     id: &str,
-    resume: Option<super::runs::ResumeRequest>,
-    who: dyson_cyber::operator::Who,
-) -> Resp {
-    // Every resume passes through here, whichever route it came in on: an
-    // engagement-boundary approval is the operator's alone to answer.
-    if resume.is_some()
-        && state.cyber_enabled()
+    who: &dyson_cyber::operator::Who,
+) -> Option<Resp> {
+    if state.cyber_enabled()
         && !matches!(who, dyson_cyber::operator::Who::Operator { .. })
         && let Some(store) = &state.history
         && let Ok(Some(record)) =
@@ -357,26 +359,140 @@ async fn dispatch(
                 if request.cyber_approval.is_some()
         )
     {
-        return json_error(
+        return Some(json_error(
             StatusCode::FORBIDDEN,
             "only an authenticated operator may approve or decline a live-target scan",
-        );
+        ));
     }
-    if let Some(ref cyber) = state.cyber
-        && let Some(ref inv) = body.investigation
-        && !inv.trim().is_empty()
-    {
-        let dyson_cyber::operator::Who::Operator { ref user_id } = who else {
-            return not_found();
-        };
-        if let Err(refusal) = cyber.ledger.check_filing(user_id, inv.trim(), &[]).await {
-            let status =
-                StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            return json_error(status, &refusal.message);
+    None
+}
+
+async fn bind_turn_investigation(
+    state: &HttpState,
+    id: &str,
+    investigation: Option<&str>,
+    who: &dyson_cyber::operator::Who,
+) -> Option<Resp> {
+    let cyber = state.cyber.as_ref()?;
+    let inv = investigation.map(str::trim).filter(|inv| !inv.is_empty())?;
+    let dyson_cyber::operator::Who::Operator { user_id } = who else {
+        return Some(not_found());
+    };
+    if let Err(refusal) = cyber.ledger.check_filing(user_id, inv, &[]).await {
+        let status =
+            StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return Some(json_error(status, &refusal.message));
+    }
+    cyber
+        .bind_chat(id, user_id, inv, state.history.as_deref())
+        .await;
+    None
+}
+
+fn preflight_continuation(
+    history: Option<&dyn dyson_persistence::ChatHistory>,
+    id: &str,
+    resume: Option<&super::runs::ResumeRequest>,
+) -> dyson_core::error::Result<()> {
+    use crate::agent::continuation::{RunCheckpoint, RunState};
+    let record = history
+        .map(|h| RunCheckpoint::load(h, id))
+        .transpose()?
+        .flatten();
+    match (record, resume) {
+        (Some(record), Some(request)) => {
+            record.validate_resume(&request.run_id, request.answer.as_ref())
         }
-        cyber
-            .bind_chat(id, user_id, inv.trim(), state.history.as_deref())
-            .await;
+        (None, Some(_)) => Err(dyson_core::error::DysonError::Llm(
+            "no saved run to resume".into(),
+        )),
+        (Some(record), None) if !matches!(record.cursor.state, RunState::Finished { .. }) => {
+            Err(dyson_core::error::DysonError::Llm(
+                "resume or cancel the unfinished run before starting another turn".into(),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn accept_resume_answer(
+    history: Option<&dyn dyson_persistence::ChatHistory>,
+    id: &str,
+    answer: &crate::agent::continuation::HumanAnswer,
+) -> dyson_core::error::Result<()> {
+    let store = history
+        .ok_or_else(|| dyson_core::error::DysonError::Llm("durable history is required".into()))?;
+    let mut record = crate::agent::continuation::RunCheckpoint::load(store, id)?
+        .ok_or_else(|| dyson_core::error::DysonError::Llm("missing continuation".into()))?;
+    record.accept_answer(store, id, answer)
+}
+
+struct ResolvedTurnProvider {
+    settings: Settings,
+    client: RateLimitedHandle<Box<dyn LlmClient>>,
+}
+
+fn resolve_turn_provider_client(
+    state: &HttpState,
+    id: &str,
+    requested_model: Option<&RuntimeModelSelection>,
+) -> Result<ResolvedTurnProvider, Box<Resp>> {
+    let turn_config = ReadyTurnConfig::resolve_with_selection(state, requested_model)
+        .map_err(|e| Box::new(service_unavailable(&e)))?;
+    let client = turn_config.client(&state.registry).map_err(|e| {
+        tracing::warn!(error = %e, chat_id = %id, "turn provider is not ready");
+        Box::new(service_unavailable(&format!(
+            "agent provider is not ready: {}",
+            e.sanitized_message()
+        )))
+    })?;
+    Ok(ResolvedTurnProvider {
+        settings: turn_config.settings,
+        client,
+    })
+}
+
+async fn prepare_accepted_turn_checkpoint(
+    handle: &Arc<ChatHandle>,
+    history: Option<&Arc<dyn dyson_persistence::ChatHistory>>,
+    id: &str,
+    prompt: &str,
+    attachments: &[crate::media::Attachment],
+    is_resume: bool,
+) -> Result<(Message, bool), Box<Resp>> {
+    let checkpoint_message = accepted_turn_checkpoint_message(prompt, attachments);
+    let checkpoint_saved = if is_resume {
+        false
+    } else {
+        match checkpoint_accepted_turn(handle, history, id, &checkpoint_message).await {
+            Ok(saved) => saved,
+            Err(e) => {
+                tracing::warn!(error = %e, chat_id = %id, "failed to checkpoint accepted user turn");
+                return Err(Box::new(internal_error("failed to persist accepted turn")));
+            }
+        }
+    };
+    Ok((checkpoint_message, checkpoint_saved))
+}
+
+async fn dispatch(
+    body: TurnBody,
+    state: Arc<HttpState>,
+    id: &str,
+    resume: Option<super::runs::ResumeRequest>,
+    who: dyson_cyber::operator::Who,
+) -> Resp {
+    // Every resume passes through here, whichever route it came in on: an
+    // engagement-boundary approval is the operator's alone to answer.
+    if resume.is_some()
+        && let Some(resp) = check_cyber_resume_approval(&state, id, &who)
+    {
+        return resp;
+    }
+    if let Some(resp) =
+        bind_turn_investigation(&state, id, body.investigation.as_deref(), &who).await
+    {
+        return resp;
     }
     let requested_model =
         match turn_model_selection(body.provider.as_deref(), body.model.as_deref()) {
@@ -427,30 +543,7 @@ async fn dispatch(
         return enqueue_turn(&handle, body).await;
     }
     // Reject replacing a saved continuation before touching its transcript.
-    let preflight = (|| -> dyson_core::error::Result<()> {
-        use crate::agent::continuation::{RunCheckpoint, RunState};
-        let record = state
-            .history
-            .as_ref()
-            .map(|h| RunCheckpoint::load(h.as_ref(), id))
-            .transpose()?
-            .flatten();
-        match (record, resume.as_ref()) {
-            (Some(record), Some(request)) => {
-                record.validate_resume(&request.run_id, request.answer.as_ref())
-            }
-            (None, Some(_)) => Err(dyson_core::error::DysonError::Llm(
-                "no saved run to resume".into(),
-            )),
-            (Some(record), None) if !matches!(record.cursor.state, RunState::Finished { .. }) => {
-                Err(dyson_core::error::DysonError::Llm(
-                    "resume or cancel the unfinished run before starting another turn".into(),
-                ))
-            }
-            _ => Ok(()),
-        }
-    })();
-    if let Err(error) = preflight {
+    if let Err(error) = preflight_continuation(state.history.as_deref(), id, resume.as_ref()) {
         handle
             .busy
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -480,67 +573,45 @@ async fn dispatch(
     }
 
     let registry = Arc::clone(&state.registry);
-    let turn_config =
-        match ReadyTurnConfig::resolve_with_selection(&state, requested_model.as_ref()) {
-            Ok(config) => config,
-            Err(e) => {
+    let ResolvedTurnProvider { settings, client } =
+        match resolve_turn_provider_client(&state, id, requested_model.as_ref()) {
+            Ok(resolved) => resolved,
+            Err(resp) => {
                 handle
                     .busy
                     .store(false, std::sync::atomic::Ordering::SeqCst);
-                return service_unavailable(&e);
+                return *resp;
             }
         };
-    let client = match turn_config.client(&registry) {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::warn!(error = %e, chat_id = %id, "turn provider is not ready");
-            handle
-                .busy
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            return service_unavailable(&format!(
-                "agent provider is not ready: {}",
-                e.sanitized_message()
-            ));
-        }
-    };
-    let settings = turn_config.settings;
 
     let history = state.history.clone();
 
     if let Some(request) = &resume
         && let Some(answer) = &request.answer
+        && let Err(error) = accept_resume_answer(history.as_deref(), id, answer)
     {
-        let saved = (|| -> dyson_core::error::Result<()> {
-            let store = history.as_ref().ok_or_else(|| {
-                dyson_core::error::DysonError::Llm("durable history is required".into())
-            })?;
-            let mut record = crate::agent::continuation::RunCheckpoint::load(store.as_ref(), id)?
-                .ok_or_else(|| {
-                dyson_core::error::DysonError::Llm("missing continuation".into())
-            })?;
-            record.accept_answer(store.as_ref(), id, answer)
-        })();
-        if let Err(error) = saved {
+        handle
+            .busy
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        return bad_request(&error.sanitized_message());
+    }
+
+    let (checkpoint_message, checkpoint_saved) = match prepare_accepted_turn_checkpoint(
+        &handle,
+        history.as_ref(),
+        id,
+        &prompt,
+        &attachments,
+        resume.is_some(),
+    )
+    .await
+    {
+        Ok(checkpoint) => checkpoint,
+        Err(resp) => {
             handle
                 .busy
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            return bad_request(&error.sanitized_message());
-        }
-    }
-
-    let checkpoint_message = accepted_turn_checkpoint_message(&prompt, &attachments);
-    let checkpoint_saved = if resume.is_some() {
-        false
-    } else {
-        match checkpoint_accepted_turn(&handle, history.as_ref(), id, &checkpoint_message).await {
-            Ok(saved) => saved,
-            Err(e) => {
-                tracing::warn!(error = %e, chat_id = %id, "failed to checkpoint accepted user turn");
-                handle
-                    .busy
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                return internal_error("failed to persist accepted turn");
-            }
+            return *resp;
         }
     };
 
