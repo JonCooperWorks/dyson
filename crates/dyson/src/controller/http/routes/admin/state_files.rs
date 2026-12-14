@@ -89,19 +89,33 @@ pub(in super::super) async fn post_state_file(
     let abs = root.join(&rel);
 
     if body.deleted {
-        match tokio::fs::remove_file(&abs).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return bad_request(&format!("remove {}: {e}", abs.display())),
-        }
-        return json_ok(&serde_json::json!({
-            "ok": true,
-            "namespace": body.namespace,
-            "path": body.path,
-            "deleted": true,
-        }));
+        return delete_state_file(&abs, &body).await;
     }
 
+    write_state_file(&abs, &body, &rel_path, max_decoded, state).await
+}
+
+async fn delete_state_file(abs: &Path, body: &RestoreStateFileBody) -> Resp {
+    match tokio::fs::remove_file(abs).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return bad_request(&format!("remove {}: {e}", abs.display())),
+    }
+    json_ok(&serde_json::json!({
+        "ok": true,
+        "namespace": body.namespace,
+        "path": body.path,
+        "deleted": true,
+    }))
+}
+
+async fn write_state_file(
+    abs: &Path,
+    body: &RestoreStateFileBody,
+    rel_path: &str,
+    max_decoded: usize,
+    state: &HttpState,
+) -> Resp {
     let Some(encoded) = body.body_b64.as_deref() else {
         return bad_request("body_b64 is required unless deleted=true");
     };
@@ -117,7 +131,7 @@ pub(in super::super) async fn post_state_file(
     }
     if crate::swarm_state_sync::is_zero_byte_chat_transcript(
         &body.namespace,
-        &rel_path,
+        rel_path,
         bytes.len() as u64,
     ) {
         return bad_request("zero-byte chat transcripts are not durable state");
@@ -137,7 +151,7 @@ pub(in super::super) async fn post_state_file(
         // The content is what matters; a wrong mtime only skews ordering.
         tracing::warn!(path = %tmp.display(), error = %e, "state restore: could not keep mtime");
     }
-    if let Err(e) = tokio::fs::rename(&tmp, &abs).await {
+    if let Err(e) = tokio::fs::rename(&tmp, abs).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return bad_request(&format!(
             "rename {} -> {}: {e}",
@@ -145,7 +159,7 @@ pub(in super::super) async fn post_state_file(
             abs.display()
         ));
     }
-    state.observe_replayed_state_file(&body.namespace, &rel_path);
+    state.observe_replayed_state_file(&body.namespace, rel_path);
     json_ok(&serde_json::json!({
         "ok": true,
         "namespace": body.namespace,

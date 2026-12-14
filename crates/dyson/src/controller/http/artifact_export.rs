@@ -322,72 +322,101 @@ pub(crate) async fn push_artefact(
             );
         }
         ExportOutcome::FallbackToLegacy { code } => {
-            if body_len <= MAX_LEGACY_INGEST_BYTES {
-                if let Some(cfg) = ingest {
-                    tracing::info!(
-                        artefact = %meta.artefact_id,
-                        chat = %meta.chat_id,
-                        code,
-                        bytes = body_len,
-                        "export: unavailable on swarm; falling back to legacy inline ingest",
-                    );
-                    push_legacy_ingest(&cfg, &source, &meta).await;
-                } else {
-                    tracing::warn!(
-                        artefact = %meta.artefact_id,
-                        chat = %meta.chat_id,
-                        code,
-                        "export: unavailable on swarm and no legacy ingest configured",
-                    );
-                    emit_live_notice(
-                        &notice_tx,
-                        format!(
-                            "\n[artefact {}: export to Swarm failed ({code}): artifact export is unavailable]\n",
-                            meta.title,
-                        ),
-                    );
-                }
-            } else {
-                report_over_cap_unavailable(&meta, body_len, code, &notice_tx);
-            }
+            handle_export_fallback(ingest, &source, &meta, body_len, code, &notice_tx).await;
         }
         ExportOutcome::Rejected {
             code,
             status,
             message,
         } => {
-            tracing::warn!(
-                artefact = %meta.artefact_id,
-                chat = %meta.chat_id,
-                code = %code,
-                status,
-                detail = %message,
-                "export: swarm rejected artefact export",
-            );
-            emit_live_notice(
-                &notice_tx,
-                format!(
-                    "\n[artefact {}: export to Swarm rejected ({code}): {message}]\n",
-                    meta.title,
-                ),
-            );
+            report_export_rejected(&meta, &code, status, &message, &notice_tx);
         }
         ExportOutcome::Failed { message } => {
-            tracing::warn!(
-                artefact = %meta.artefact_id,
-                chat = %meta.chat_id,
-                error = %message,
-                "export: swarm artefact export failed",
-            );
-            emit_live_notice(
-                &notice_tx,
-                format!(
-                    "\n[artefact {}: export to Swarm failed: {message}]\n",
-                    meta.title,
-                ),
-            );
+            report_export_failed(&meta, &message, &notice_tx);
         }
     }
+}
+
+async fn handle_export_fallback(
+    ingest: Option<IngestConfig>,
+    source: &ExportSource,
+    meta: &ExportMetadata,
+    body_len: u64,
+    code: &'static str,
+    notice_tx: &Option<broadcast::Sender<SseEvent>>,
+) {
+    if body_len > MAX_LEGACY_INGEST_BYTES {
+        report_over_cap_unavailable(meta, body_len, code, notice_tx);
+        return;
+    }
+    if let Some(cfg) = ingest {
+        tracing::info!(
+            artefact = %meta.artefact_id,
+            chat = %meta.chat_id,
+            code,
+            bytes = body_len,
+            "export: unavailable on swarm; falling back to legacy inline ingest",
+        );
+        push_legacy_ingest(&cfg, source, meta).await;
+    } else {
+        tracing::warn!(
+            artefact = %meta.artefact_id,
+            chat = %meta.chat_id,
+            code,
+            "export: unavailable on swarm and no legacy ingest configured",
+        );
+        emit_live_notice(
+            notice_tx,
+            format!(
+                "\n[artefact {}: export to Swarm failed ({code}): artifact export is unavailable]\n",
+                meta.title,
+            ),
+        );
+    }
+}
+
+fn report_export_rejected(
+    meta: &ExportMetadata,
+    code: &str,
+    status: u16,
+    message: &str,
+    notice_tx: &Option<broadcast::Sender<SseEvent>>,
+) {
+    tracing::warn!(
+        artefact = %meta.artefact_id,
+        chat = %meta.chat_id,
+        code = %code,
+        status,
+        detail = %message,
+        "export: swarm rejected artefact export",
+    );
+    emit_live_notice(
+        notice_tx,
+        format!(
+            "\n[artefact {}: export to Swarm rejected ({code}): {message}]\n",
+            meta.title,
+        ),
+    );
+}
+
+fn report_export_failed(
+    meta: &ExportMetadata,
+    message: &str,
+    notice_tx: &Option<broadcast::Sender<SseEvent>>,
+) {
+    tracing::warn!(
+        artefact = %meta.artefact_id,
+        chat = %meta.chat_id,
+        error = %message,
+        "export: swarm artefact export failed",
+    );
+    emit_live_notice(
+        notice_tx,
+        format!(
+            "\n[artefact {}: export to Swarm failed: {message}]\n",
+            meta.title,
+        ),
+    );
 }
 
 fn report_over_cap_unavailable(
@@ -455,7 +484,14 @@ async fn push_legacy_ingest(cfg: &IngestConfig, source: &ExportSource, meta: &Ex
         .json(&payload)
         .send()
         .await;
-    match r {
+    log_legacy_ingest_result(meta, r);
+}
+
+fn log_legacy_ingest_result(
+    meta: &ExportMetadata,
+    result: Result<reqwest::Response, reqwest::Error>,
+) {
+    match result {
         Ok(resp) if resp.status().is_success() => {
             tracing::debug!(
                 artefact = %meta.artefact_id,

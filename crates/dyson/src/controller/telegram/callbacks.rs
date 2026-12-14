@@ -121,6 +121,35 @@ pub(super) async fn handle_reaction(
     agents: &tokio::sync::RwLock<HashMap<i64, Arc<ChatEntry>>>,
 ) {
     let chat_id = reaction.chat.id;
+    let Some((entry, turn_index)) = resolve_reaction_target(reaction, agents).await else {
+        return;
+    };
+
+    // Lock the agent to record feedback.
+    let ca = entry.agent.lock().await;
+    let Some(ref agent) = ca.agent else {
+        tracing::debug!(chat_id, "agent not available for feedback");
+        return;
+    };
+
+    // Empty new_reaction means the user removed their reaction.
+    if reaction.new_reaction.is_empty() {
+        clear_reaction_feedback(agent, chat_id, turn_index);
+        return;
+    }
+
+    let Some((emoji, rating)) = parse_reaction_rating(reaction) else {
+        return;
+    };
+
+    record_reaction_feedback(agent, chat_id, turn_index, emoji, rating);
+}
+
+async fn resolve_reaction_target(
+    reaction: &types::MessageReactionUpdated,
+    agents: &tokio::sync::RwLock<HashMap<i64, Arc<ChatEntry>>>,
+) -> Option<(Arc<ChatEntry>, usize)> {
+    let chat_id = reaction.chat.id;
     let message_id = reaction.message_id;
 
     // Look up the chat entry to find the message_id → turn_index mapping.
@@ -129,7 +158,7 @@ pub(super) async fn handle_reaction(
         Some(e) => Arc::clone(e),
         None => {
             tracing::debug!(chat_id, message_id, "reaction on unknown chat — ignoring");
-            return;
+            return None;
         }
     };
     drop(agents_map);
@@ -143,27 +172,19 @@ pub(super) async fn handle_reaction(
                 message_id,
                 "reaction on unmapped message — ignoring"
             );
-            return;
+            return None;
         }
     };
     drop(id_map);
 
-    // Lock the agent to record feedback.
-    let ca = entry.agent.lock().await;
-    let Some(ref agent) = ca.agent else {
-        tracing::debug!(chat_id, "agent not available for feedback");
-        return;
-    };
+    Some((entry, turn_index))
+}
 
-    // Empty new_reaction means the user removed their reaction.
-    if reaction.new_reaction.is_empty() {
-        if let Err(e) = agent.remove_feedback(turn_index) {
-            tracing::warn!(error = %e, chat_id, turn_index, "failed to remove feedback");
-        } else {
-            tracing::info!(chat_id, turn_index, "feedback removed (reaction cleared)");
-        }
-        return;
-    }
+fn parse_reaction_rating(
+    reaction: &types::MessageReactionUpdated,
+) -> Option<(&str, dyson_common::feedback::FeedbackRating)> {
+    let chat_id = reaction.chat.id;
+    let message_id = reaction.message_id;
 
     // Extract the first standard emoji from the reaction.
     let emoji = reaction.new_reaction.iter().find_map(|r| {
@@ -180,15 +201,33 @@ pub(super) async fn handle_reaction(
             message_id,
             "reaction has no standard emoji — ignoring"
         );
-        return;
+        return None;
     };
 
     // Convert emoji → rating at the Telegram boundary.
     let Some(rating) = dyson_common::feedback::FeedbackRating::from_emoji(emoji) else {
         tracing::debug!(chat_id, emoji, "unknown emoji reaction — ignoring");
-        return;
+        return None;
     };
 
+    Some((emoji, rating))
+}
+
+fn clear_reaction_feedback(agent: &crate::agent::Agent, chat_id: i64, turn_index: usize) {
+    if let Err(e) = agent.remove_feedback(turn_index) {
+        tracing::warn!(error = %e, chat_id, turn_index, "failed to remove feedback");
+    } else {
+        tracing::info!(chat_id, turn_index, "feedback removed (reaction cleared)");
+    }
+}
+
+fn record_reaction_feedback(
+    agent: &crate::agent::Agent,
+    chat_id: i64,
+    turn_index: usize,
+    emoji: &str,
+    rating: dyson_common::feedback::FeedbackRating,
+) {
     if let Err(e) = agent.record_feedback(turn_index, rating) {
         tracing::warn!(error = %e, chat_id, turn_index, "failed to save feedback");
     } else {

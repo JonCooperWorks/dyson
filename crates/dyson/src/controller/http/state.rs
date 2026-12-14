@@ -405,11 +405,7 @@ impl ChatHandle {
             q.iter().cloned().collect()
         };
         if snapshot.is_empty() {
-            if let Err(e) = tokio::fs::remove_file(path).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(error = %e, chat_id = %self.chat_id, "failed to remove empty queue file");
-            }
+            remove_empty_queue_file(path, &self.chat_id).await;
             return;
         }
         if let Some(parent) = path.parent()
@@ -418,16 +414,7 @@ impl ChatHandle {
             tracing::warn!(error = %e, chat_id = %self.chat_id, "failed to create queue dir");
             return;
         }
-        match serde_json::to_vec(&snapshot) {
-            Ok(json) => {
-                if let Err(e) = tokio::fs::write(path, json).await {
-                    tracing::warn!(error = %e, chat_id = %self.chat_id, "failed to persist queued turns");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, chat_id = %self.chat_id, "failed to serialize queued turns")
-            }
-        }
+        write_queue_snapshot(path, &self.chat_id, &snapshot).await;
     }
 
     /// Emit an event: push into the rolling replay buffer (so a
@@ -1159,58 +1146,7 @@ impl HttpState {
         chat_id: &str,
         path: &std::path::Path,
     ) -> Option<(String, String)> {
-        // Files <= 25 MiB stay buffered in memory (preserving existing behavior).
-        // Larger files stream directly from disk (up to MAX_EXPORT_FILE_BYTES when
-        // Swarm export is configured; otherwise capped at 25 MiB to avoid serving
-        // unbounded local files unexpectedly).
-        let export_enabled = self
-            .export
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        let effective_cap = if export_enabled {
-            MAX_EXPORT_FILE_BYTES
-        } else {
-            MAX_LEGACY_INGEST_BYTES
-        };
-        let file_len = match std::fs::metadata(path) {
-            Ok(m) if m.len() > effective_cap => {
-                tracing::warn!(
-                    path = %path.display(),
-                    bytes = m.len(),
-                    "file too large to publish as browser artefact",
-                );
-                return None;
-            }
-            Ok(m) => m.len(),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    path = %path.display(),
-                    "stat failed — cannot publish browser artefact",
-                );
-                return None;
-            }
-        };
-        let body = if file_len <= MAX_LEGACY_INGEST_BYTES {
-            let bytes = match std::fs::read(path) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        path = %path.display(),
-                        "read failed — cannot publish browser artefact",
-                    );
-                    return None;
-                }
-            };
-            FileBody::Memory(bytes)
-        } else {
-            FileBody::Disk {
-                path: path.to_path_buf(),
-                len: file_len,
-            }
-        };
+        let body = self.read_artefact_file_body(path)?;
 
         let name = path
             .file_name()
@@ -1221,37 +1157,7 @@ impl HttpState {
         let inline_image = mime.starts_with("image/");
         let bytes_len = body.len();
 
-        let file_id = format!(
-            "f{}",
-            self.file_id
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let file_url = format!("/api/conversations/{chat_id}/files/{file_id}");
-        let mut file_entry = FileEntry {
-            body,
-            mime: mime.clone(),
-            name: name.clone(),
-            chat_id: chat_id.to_string(),
-        };
-        if let Some(dir) = self.data_dir.as_ref()
-            && let Some(persisted) = FileStore::persist_static(dir, &file_id, &file_entry)
-            && matches!(file_entry.body, FileBody::Disk { .. })
-        {
-            file_entry.body = FileBody::Disk {
-                path: persisted,
-                len: bytes_len,
-            };
-        }
-        // Recover from poisoning so a previous panicked holder doesn't
-        // permanently stop the cache from accepting new entries (the
-        // disk write above already happened, so a silent skip on Err
-        // would orphan the bytes for in-process readers until restart).
-        let mut s = match self.files.lock() {
-            Ok(s) => s,
-            Err(p) => p.into_inner(),
-        };
-        s.put(file_id.clone(), file_entry);
-        drop(s);
+        let (file_id, file_url) = self.store_published_file(chat_id, body, &mime, &name);
 
         let kind = if inline_image {
             dyson_core::message::ArtefactKind::Image
@@ -1296,6 +1202,126 @@ impl HttpState {
         s.put(artefact_id.clone(), entry);
         drop(s);
 
+        self.broadcast_published_artefact(
+            chat_id,
+            PublishedArtefactNotice {
+                artefact_id: &artefact_id,
+                kind,
+                name,
+                mime,
+                file_url,
+                artefact_url,
+                inline_image,
+                bytes_len,
+                metadata,
+            },
+        );
+
+        Some((file_id, artefact_id))
+    }
+
+    fn stat_artefact_file_len(&self, path: &std::path::Path) -> Option<u64> {
+        // Files <= 25 MiB stay buffered in memory (preserving existing behavior).
+        // Larger files stream directly from disk (up to MAX_EXPORT_FILE_BYTES when
+        // Swarm export is configured; otherwise capped at 25 MiB to avoid serving
+        // unbounded local files unexpectedly).
+        let export_enabled = self
+            .export
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        let effective_cap = if export_enabled {
+            MAX_EXPORT_FILE_BYTES
+        } else {
+            MAX_LEGACY_INGEST_BYTES
+        };
+        match std::fs::metadata(path) {
+            Ok(m) if m.len() > effective_cap => {
+                tracing::warn!(
+                    path = %path.display(),
+                    bytes = m.len(),
+                    "file too large to publish as browser artefact",
+                );
+                None
+            }
+            Ok(m) => Some(m.len()),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "stat failed — cannot publish browser artefact",
+                );
+                None
+            }
+        }
+    }
+
+    fn read_artefact_file_body(&self, path: &std::path::Path) -> Option<FileBody> {
+        let file_len = self.stat_artefact_file_len(path)?;
+        if file_len <= MAX_LEGACY_INGEST_BYTES {
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "read failed — cannot publish browser artefact",
+                    );
+                    return None;
+                }
+            };
+            Some(FileBody::Memory(bytes))
+        } else {
+            Some(FileBody::Disk {
+                path: path.to_path_buf(),
+                len: file_len,
+            })
+        }
+    }
+
+    fn store_published_file(
+        &self,
+        chat_id: &str,
+        body: FileBody,
+        mime: &str,
+        name: &str,
+    ) -> (String, String) {
+        let bytes_len = body.len();
+        let file_id = format!(
+            "f{}",
+            self.file_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let file_url = format!("/api/conversations/{chat_id}/files/{file_id}");
+        let mut file_entry = FileEntry {
+            body,
+            mime: mime.to_string(),
+            name: name.to_string(),
+            chat_id: chat_id.to_string(),
+        };
+        if let Some(dir) = self.data_dir.as_ref()
+            && let Some(persisted) = FileStore::persist_static(dir, &file_id, &file_entry)
+            && matches!(file_entry.body, FileBody::Disk { .. })
+        {
+            file_entry.body = FileBody::Disk {
+                path: persisted,
+                len: bytes_len,
+            };
+        }
+        // Recover from poisoning so a previous panicked holder doesn't
+        // permanently stop the cache from accepting new entries (the
+        // disk write above already happened, so a silent skip on Err
+        // would orphan the bytes for in-process readers until restart).
+        let mut s = match self.files.lock() {
+            Ok(s) => s,
+            Err(p) => p.into_inner(),
+        };
+        s.put(file_id.clone(), file_entry);
+        drop(s);
+        (file_id, file_url)
+    }
+
+    fn broadcast_published_artefact(&self, chat_id: &str, notice: PublishedArtefactNotice<'_>) {
         // Best-effort live SSE broadcast: if a browser is currently
         // subscribed to this chat, it sees the new file + artefact
         // without needing to re-list.  `try_lock` keeps us sync-safe
@@ -1319,24 +1345,55 @@ impl HttpState {
             && let Some(handle) = guard.get(chat_id).cloned()
         {
             handle.emit(SseEvent::File {
-                name: name.clone(),
-                mime_type: mime.clone(),
-                url: file_url,
-                inline_image,
+                name: notice.name.clone(),
+                mime_type: notice.mime,
+                url: notice.file_url,
+                inline_image: notice.inline_image,
                 parent_tool_id: None,
             });
             handle.emit(SseEvent::Artefact {
-                id: artefact_id.clone(),
-                kind,
-                title: name,
-                url: artefact_url,
-                bytes: usize::try_from(bytes_len).unwrap_or(usize::MAX),
-                metadata: Some(metadata),
+                id: notice.artefact_id.to_string(),
+                kind: notice.kind,
+                title: notice.name,
+                url: notice.artefact_url,
+                bytes: usize::try_from(notice.bytes_len).unwrap_or(usize::MAX),
+                metadata: Some(notice.metadata),
                 parent_tool_id: None,
             });
         }
+    }
+}
 
-        Some((file_id, artefact_id))
+struct PublishedArtefactNotice<'a> {
+    artefact_id: &'a str,
+    kind: dyson_core::message::ArtefactKind,
+    name: String,
+    mime: String,
+    file_url: String,
+    artefact_url: String,
+    inline_image: bool,
+    bytes_len: u64,
+    metadata: serde_json::Value,
+}
+
+async fn remove_empty_queue_file(path: &std::path::Path, chat_id: &str) {
+    if let Err(e) = tokio::fs::remove_file(path).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %e, chat_id = %chat_id, "failed to remove empty queue file");
+    }
+}
+
+async fn write_queue_snapshot(path: &std::path::Path, chat_id: &str, snapshot: &[QueuedTurn]) {
+    match serde_json::to_vec(snapshot) {
+        Ok(json) => {
+            if let Err(e) = tokio::fs::write(path, json).await {
+                tracing::warn!(error = %e, chat_id = %chat_id, "failed to persist queued turns");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, chat_id = %chat_id, "failed to serialize queued turns")
+        }
     }
 }
 
