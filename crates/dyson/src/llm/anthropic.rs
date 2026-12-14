@@ -393,6 +393,138 @@ impl LlmClient for AnthropicClient {
 /// Used with `BaseSseParser<AnthropicJsonParser>`.
 struct AnthropicJsonParser;
 
+impl AnthropicJsonParser {
+    fn parse_content_block_start(
+        json: &serde_json::Value,
+        ctx: &mut ToolBufferContext,
+        events: &mut Vec<Result<StreamEvent>>,
+    ) {
+        let Some(index) = json["index"].as_u64().map(|n| n as usize) else {
+            return;
+        };
+        let block = &json["content_block"];
+        let Some(block_type) = block["type"].as_str() else {
+            return;
+        };
+
+        if block_type == "tool_use" {
+            let id = block["id"].as_str().unwrap_or("").to_string();
+            let name = block["name"].as_str().unwrap_or("").to_string();
+
+            if let Some(err_event) = ctx.start_tool(index, id.clone(), name.clone()) {
+                events.push(Ok(err_event));
+                return;
+            }
+
+            events.push(Ok(StreamEvent::ToolUseStart { id, name }));
+        } else if block_type == "thinking" {
+            ctx.thinking_blocks.insert(index);
+        }
+    }
+
+    fn parse_content_block_delta(
+        json: &serde_json::Value,
+        ctx: &mut ToolBufferContext,
+        events: &mut Vec<Result<StreamEvent>>,
+    ) {
+        let Some(index) = json["index"].as_u64().map(|n| n as usize) else {
+            return;
+        };
+        let delta = &json["delta"];
+        let Some(delta_type) = delta["type"].as_str() else {
+            return;
+        };
+
+        match delta_type {
+            "thinking_delta" => {
+                if let Some(text) = delta["thinking"].as_str() {
+                    events.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
+                }
+            }
+            "text_delta" => {
+                if let Some(text) = delta["text"].as_str() {
+                    if ctx.thinking_blocks.contains(&index) {
+                        events.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
+                    } else {
+                        events.push(Ok(StreamEvent::TextDelta(text.to_string())));
+                    }
+                }
+            }
+            "input_json_delta" => {
+                if let Some(partial) = delta["partial_json"].as_str() {
+                    if let Some(err_event) = ctx.append_tool_json(index, partial) {
+                        events.push(Ok(err_event));
+                        return;
+                    }
+                    events.push(Ok(StreamEvent::ToolUseInputDelta(partial.to_string())));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_content_block_stop(
+        json: &serde_json::Value,
+        ctx: &mut ToolBufferContext,
+        events: &mut Vec<Result<StreamEvent>>,
+    ) {
+        let Some(index) = json["index"].as_u64().map(|n| n as usize) else {
+            return;
+        };
+        if let Some(result) = ctx.finalize_tool(index) {
+            match result {
+                Ok(event) => events.push(Ok(event)),
+                Err(e) => {
+                    tracing::error!(error = %e, "tool call finalization failed");
+                }
+            }
+        }
+    }
+
+    fn parse_message_delta(json: &serde_json::Value, events: &mut Vec<Result<StreamEvent>>) {
+        let Some(stop_str) = json["delta"]["stop_reason"].as_str() else {
+            return;
+        };
+        let stop_reason = match stop_str {
+            "end_turn" => StopReason::EndTurn,
+            "tool_use" => StopReason::ToolUse,
+            "max_tokens" => StopReason::MaxTokens,
+            other => {
+                tracing::warn!(stop_reason = other, "unknown stop reason");
+                StopReason::EndTurn
+            }
+        };
+        let output_tokens = json["usage"]["output_tokens"].as_u64().map(|n| n as usize);
+        events.push(Ok(StreamEvent::MessageComplete {
+            stop_reason,
+            output_tokens,
+        }));
+    }
+
+    fn parse_error(json: &serde_json::Value, events: &mut Vec<Result<StreamEvent>>) {
+        let message = json["error"]["message"]
+            .as_str()
+            .unwrap_or("unknown error")
+            .to_string();
+        let error_type = json["error"]["type"].as_str().unwrap_or("");
+        let err = match error_type {
+            // SSE error frames don't carry HTTP headers — no hint
+            // available, so the retry decorator falls back to its
+            // exponential schedule.
+            "overloaded_error" => DysonError::LlmOverloaded {
+                message,
+                retry_after: None,
+            },
+            "rate_limit_error" => DysonError::LlmRateLimit {
+                message,
+                retry_after: None,
+            },
+            _ => DysonError::Llm(message),
+        };
+        events.push(Ok(StreamEvent::Error(err)));
+    }
+}
+
 impl SseJsonParser for AnthropicJsonParser {
     fn parse_json(
         &mut self,
@@ -406,123 +538,11 @@ impl SseJsonParser for AnthropicJsonParser {
         };
 
         match event_type {
-            "content_block_start" => {
-                let Some(index) = json["index"].as_u64().map(|n| n as usize) else {
-                    return events;
-                };
-                let block = &json["content_block"];
-                let Some(block_type) = block["type"].as_str() else {
-                    return events;
-                };
-
-                if block_type == "tool_use" {
-                    let id = block["id"].as_str().unwrap_or("").to_string();
-                    let name = block["name"].as_str().unwrap_or("").to_string();
-
-                    if let Some(err_event) = ctx.start_tool(index, id.clone(), name.clone()) {
-                        events.push(Ok(err_event));
-                        return events;
-                    }
-
-                    events.push(Ok(StreamEvent::ToolUseStart { id, name }));
-                } else if block_type == "thinking" {
-                    ctx.thinking_blocks.insert(index);
-                }
-            }
-
-            "content_block_delta" => {
-                let Some(index) = json["index"].as_u64().map(|n| n as usize) else {
-                    return events;
-                };
-                let delta = &json["delta"];
-                let Some(delta_type) = delta["type"].as_str() else {
-                    return events;
-                };
-
-                match delta_type {
-                    "thinking_delta" => {
-                        if let Some(text) = delta["thinking"].as_str() {
-                            events.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
-                        }
-                    }
-                    "text_delta" => {
-                        if let Some(text) = delta["text"].as_str() {
-                            if ctx.thinking_blocks.contains(&index) {
-                                events.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
-                            } else {
-                                events.push(Ok(StreamEvent::TextDelta(text.to_string())));
-                            }
-                        }
-                    }
-                    "input_json_delta" => {
-                        if let Some(partial) = delta["partial_json"].as_str() {
-                            if let Some(err_event) = ctx.append_tool_json(index, partial) {
-                                events.push(Ok(err_event));
-                                return events;
-                            }
-                            events.push(Ok(StreamEvent::ToolUseInputDelta(partial.to_string())));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            "content_block_stop" => {
-                let Some(index) = json["index"].as_u64().map(|n| n as usize) else {
-                    return events;
-                };
-                if let Some(result) = ctx.finalize_tool(index) {
-                    match result {
-                        Ok(event) => events.push(Ok(event)),
-                        Err(e) => {
-                            tracing::error!(error = %e, "tool call finalization failed");
-                        }
-                    }
-                }
-            }
-
-            "message_delta" => {
-                if let Some(stop_str) = json["delta"]["stop_reason"].as_str() {
-                    let stop_reason = match stop_str {
-                        "end_turn" => StopReason::EndTurn,
-                        "tool_use" => StopReason::ToolUse,
-                        "max_tokens" => StopReason::MaxTokens,
-                        other => {
-                            tracing::warn!(stop_reason = other, "unknown stop reason");
-                            StopReason::EndTurn
-                        }
-                    };
-                    let output_tokens = json["usage"]["output_tokens"].as_u64().map(|n| n as usize);
-                    events.push(Ok(StreamEvent::MessageComplete {
-                        stop_reason,
-                        output_tokens,
-                    }));
-                }
-            }
-
-            "error" => {
-                let message = json["error"]["message"]
-                    .as_str()
-                    .unwrap_or("unknown error")
-                    .to_string();
-                let error_type = json["error"]["type"].as_str().unwrap_or("");
-                let err = match error_type {
-                    // SSE error frames don't carry HTTP headers — no hint
-                    // available, so the retry decorator falls back to its
-                    // exponential schedule.
-                    "overloaded_error" => DysonError::LlmOverloaded {
-                        message,
-                        retry_after: None,
-                    },
-                    "rate_limit_error" => DysonError::LlmRateLimit {
-                        message,
-                        retry_after: None,
-                    },
-                    _ => DysonError::Llm(message),
-                };
-                events.push(Ok(StreamEvent::Error(err)));
-            }
-
+            "content_block_start" => Self::parse_content_block_start(json, ctx, &mut events),
+            "content_block_delta" => Self::parse_content_block_delta(json, ctx, &mut events),
+            "content_block_stop" => Self::parse_content_block_stop(json, ctx, &mut events),
+            "message_delta" => Self::parse_message_delta(json, &mut events),
+            "error" => Self::parse_error(json, &mut events),
             _ => {}
         }
 

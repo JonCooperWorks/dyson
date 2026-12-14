@@ -450,6 +450,91 @@ impl Agent {
         output.flush()
     }
 
+    fn handle_budget_exceeded(
+        &mut self,
+        assistant_msg: Message,
+        output: &mut dyn Output,
+    ) -> Result<()> {
+        let error = dyson_core::error::DysonError::Llm("token budget exceeded".into());
+        self.conversation.messages.push(assistant_msg);
+        self.last_run_status = dyson_harness::protocol::RunStatus::BudgetExceeded;
+        tracing::warn!(
+            used = self.conversation.token_budget.output_tokens_used,
+            "token budget exceeded — stopping agent loop"
+        );
+        output.error(&error)
+    }
+
+    fn handle_truncated_text_response(
+        &mut self,
+        assistant_msg: Message,
+        progress: &mut TurnProgress,
+    ) {
+        tracing::warn!("response truncated by max_tokens — injecting continuation prompt");
+        if let Some(text) = assistant_msg.last_text() {
+            progress.continuation_prefix.push_str(text);
+        }
+        self.conversation.messages.push(assistant_msg);
+        self.conversation.messages.push(Message::user(
+            "[Your previous response was cut off because it exceeded the \
+             output token limit. Please continue exactly where you left off.]",
+        ));
+    }
+
+    fn handle_truncated_tool_call(&mut self, assistant_msg: Message, tool_calls: &[ToolCall]) {
+        let names: Vec<&str> = tool_calls
+            .iter()
+            .filter_map(|call| {
+                call.input
+                    .get("_parse_error")
+                    .is_some()
+                    .then_some(call.name.as_str())
+            })
+            .collect();
+        tracing::warn!(
+            tools = ?names,
+            "tool call JSON truncated by max_tokens — redirecting LLM to split work"
+        );
+        self.conversation.messages.push(assistant_msg);
+        self.conversation
+            .messages
+            .push(Message::user(MAXTOKENS_TOOL_CALL_TRUNCATED));
+    }
+
+    async fn dispatch_iteration_tool_calls(
+        &mut self,
+        assistant_msg: Message,
+        tool_calls: Vec<ToolCall>,
+        iteration: usize,
+        progress: &mut TurnProgress,
+        output: &mut dyn Output,
+    ) -> Result<LoopControl> {
+        self.conversation.messages.push(assistant_msg);
+        if let Some(record) = &mut self.continuation {
+            record.progress = progress.clone();
+        }
+        self.transition(super::continuation::Transition::Selected(
+            tool_calls.clone(),
+        ))?;
+        if self.pause_at_boundary()? {
+            return Ok(LoopControl::Break);
+        }
+        self.execute_tool_calls(&tool_calls, output).await?;
+        if self.pause_at_boundary()? {
+            return Ok(LoopControl::Break);
+        }
+        self.admit_pending_user_messages(output).await?;
+        self.maybe_inject_budget_warning(iteration, output);
+        if iteration == self.max_iterations - 1 {
+            tracing::warn!(
+                max = self.max_iterations,
+                "agent hit maximum iterations — requesting summary"
+            );
+            progress.hit_max_iterations = true;
+        }
+        Ok(LoopControl::Continue)
+    }
+
     async fn handle_iteration_response(
         &mut self,
         response: IterationResponse,
@@ -476,14 +561,7 @@ impl Agent {
             .max_output_tokens
             .is_some_and(|max| self.conversation.token_budget.output_tokens_used > max)
         {
-            let error = dyson_core::error::DysonError::Llm("token budget exceeded".into());
-            self.conversation.messages.push(assistant_msg);
-            self.last_run_status = dyson_harness::protocol::RunStatus::BudgetExceeded;
-            tracing::warn!(
-                used = self.conversation.token_budget.output_tokens_used,
-                "token budget exceeded — stopping agent loop"
-            );
-            output.error(&error)?;
+            self.handle_budget_exceeded(assistant_msg, output)?;
             return Ok(LoopControl::Break);
         }
         if let Some(text) = assistant_msg.last_text() {
@@ -496,15 +574,7 @@ impl Agent {
             && tool_calls.is_empty()
             && tool_mode != crate::llm::ToolMode::Observe
         {
-            tracing::warn!("response truncated by max_tokens — injecting continuation prompt");
-            if let Some(text) = assistant_msg.last_text() {
-                progress.continuation_prefix.push_str(text);
-            }
-            self.conversation.messages.push(assistant_msg);
-            self.conversation.messages.push(Message::user(
-                "[Your previous response was cut off because it exceeded the \
-                 output token limit. Please continue exactly where you left off.]",
-            ));
+            self.handle_truncated_text_response(assistant_msg, progress);
             return Ok(LoopControl::Continue);
         }
 
@@ -514,23 +584,7 @@ impl Agent {
                 .iter()
                 .any(|call| call.input.get("_parse_error").is_some());
         if truncated_tool_call {
-            let names: Vec<&str> = tool_calls
-                .iter()
-                .filter_map(|call| {
-                    call.input
-                        .get("_parse_error")
-                        .is_some()
-                        .then_some(call.name.as_str())
-                })
-                .collect();
-            tracing::warn!(
-                tools = ?names,
-                "tool call JSON truncated by max_tokens — redirecting LLM to split work"
-            );
-            self.conversation.messages.push(assistant_msg);
-            self.conversation
-                .messages
-                .push(Message::user(MAXTOKENS_TOOL_CALL_TRUNCATED));
+            self.handle_truncated_tool_call(assistant_msg, &tool_calls);
             return Ok(LoopControl::Continue);
         }
 
@@ -538,30 +592,8 @@ impl Agent {
             self.finish_text_response(assistant_msg, progress, output)?;
             return Ok(LoopControl::Break);
         }
-        self.conversation.messages.push(assistant_msg);
-        if let Some(record) = &mut self.continuation {
-            record.progress = progress.clone();
-        }
-        self.transition(super::continuation::Transition::Selected(
-            tool_calls.clone(),
-        ))?;
-        if self.pause_at_boundary()? {
-            return Ok(LoopControl::Break);
-        }
-        self.execute_tool_calls(&tool_calls, output).await?;
-        if self.pause_at_boundary()? {
-            return Ok(LoopControl::Break);
-        }
-        self.admit_pending_user_messages(output).await?;
-        self.maybe_inject_budget_warning(iteration, output);
-        if iteration == self.max_iterations - 1 {
-            tracing::warn!(
-                max = self.max_iterations,
-                "agent hit maximum iterations — requesting summary"
-            );
-            progress.hit_max_iterations = true;
-        }
-        Ok(LoopControl::Continue)
+        self.dispatch_iteration_tool_calls(assistant_msg, tool_calls, iteration, progress, output)
+            .await
     }
 
     /// Inner agent loop shared by [`run()`], [`run_with_blocks()`], and
@@ -858,6 +890,26 @@ impl Agent {
         fragments
     }
 
+    async fn run_auto_compaction(
+        &mut self,
+        estimated_tokens: usize,
+        threshold: usize,
+        output: &mut dyn Output,
+    ) {
+        // Surface to the controller so the UI can show a transient
+        // "compacting context…" notice instead of a silent stall
+        // while the summarisation LLM call runs.
+        if let Err(e) = output.compacting_started(estimated_tokens, threshold) {
+            tracing::warn!(error = %e, "failed to emit compacting_started event");
+        }
+        if let Err(e) = self.compact(output).await {
+            tracing::warn!(
+                error = %e,
+                "auto-compaction failed — continuing with full history"
+            );
+        }
+    }
+
     /// Auto-compact if estimated context tokens exceed the threshold.
     async fn auto_compact_if_needed(&mut self, turn_system_prompt: &str, output: &mut dyn Output) {
         if self.conversation.messages.len() <= self.compaction_config.protect_head {
@@ -865,26 +917,17 @@ impl Agent {
         }
         let threshold = self.compaction_config.threshold();
         let estimated_tokens = self.estimate_context_tokens(turn_system_prompt);
-        if estimated_tokens > threshold {
-            tracing::info!(
-                estimated_tokens,
-                threshold,
-                messages = self.conversation.messages.len(),
-                "estimated context tokens exceed compaction threshold — compacting"
-            );
-            // Surface to the controller so the UI can show a transient
-            // "compacting context…" notice instead of a silent stall
-            // while the summarisation LLM call runs.
-            if let Err(e) = output.compacting_started(estimated_tokens, threshold) {
-                tracing::warn!(error = %e, "failed to emit compacting_started event");
-            }
-            if let Err(e) = self.compact(output).await {
-                tracing::warn!(
-                    error = %e,
-                    "auto-compaction failed — continuing with full history"
-                );
-            }
+        if estimated_tokens <= threshold {
+            return;
         }
+        tracing::info!(
+            estimated_tokens,
+            threshold,
+            messages = self.conversation.messages.len(),
+            "estimated context tokens exceed compaction threshold — compacting"
+        );
+        self.run_auto_compaction(estimated_tokens, threshold, output)
+            .await;
     }
 
     /// Log the start of an LLM iteration.
@@ -943,72 +986,10 @@ impl Agent {
         }
     }
 
-    /// Stream an LLM response, invoking controller recovery on failure.
-    ///
-    /// Transient failures (429, overloaded, transport errors) are retried
-    /// *inside* the `LlmClient` by `RetryingLlmClient` with exponential
-    /// backoff — by the time an error reaches this function, the client
-    /// has already exhausted its retries.  All that's left for this layer
-    /// is to ask the controller whether a non-retryable error (e.g. "model
-    /// doesn't support tools") should trigger a `RetryWithoutTools` or
-    /// `RetryWithoutImages` recovery.
-    async fn stream_with_retry(
+    fn reserve_stream_budget(
         &mut self,
         skill_fragments: &str,
-        recovered_this_turn: &mut bool,
-        output: &mut dyn Output,
-    ) -> StreamResult {
-        let tools_for_llm = self.tool_registry.definitions_for_llm();
-
-        // The agent's own sliding-window limiter is not a provider error:
-        // we know locally when the window frees, so wait it out (bounded)
-        // instead of hard-failing the whole turn.  Provider-side 429s are
-        // handled separately by RetryingLlmClient.
-        let client = {
-            let mut waited = std::time::Duration::ZERO;
-            loop {
-                match self.client.access() {
-                    Ok(c) => break c,
-                    Err(dyson_core::error::DysonError::RateLimit { limit, window_secs }) => {
-                        // The oldest event ages out of the sliding window
-                        // after at most `window_secs`, so a bound of one
-                        // full window (plus slack, capped for sanity)
-                        // guarantees a slot frees — unless another caller
-                        // keeps stealing it, at which point we give up.
-                        let max_wait = std::time::Duration::from_secs(window_secs.max(1))
-                            .saturating_add(std::time::Duration::from_secs(1))
-                            .min(std::time::Duration::from_secs(300));
-                        if waited >= max_wait {
-                            return StreamResult::Error(dyson_core::error::DysonError::RateLimit {
-                                limit,
-                                window_secs,
-                            });
-                        }
-                        let poll = std::time::Duration::from_millis(
-                            (window_secs.saturating_mul(1000) / 10).clamp(50, 1000),
-                        );
-                        tracing::info!(
-                            window_secs,
-                            waited_ms = waited.as_millis() as u64,
-                            "self-imposed rate limit hit — waiting for the window to free"
-                        );
-                        tokio::select! {
-                            _ = tokio::time::sleep(poll) => {}
-                            _ = self.tool_context.cancellation.cancelled() => {
-                                tracing::info!("rate-limit wait interrupted — agent cancelled");
-                                return StreamResult::Error(dyson_core::error::DysonError::RateLimit {
-                                    limit,
-                                    window_secs,
-                                });
-                            }
-                        }
-                        waited += poll;
-                    }
-                    Err(e) => return StreamResult::Error(e),
-                }
-            }
-        };
-
+    ) -> Result<crate::llm::CompletionConfig> {
         let mut config = self.budgeted_config();
         let budget = &self.conversation.token_budget;
         config.max_tokens = config.max_tokens.min(
@@ -1036,15 +1017,73 @@ impl Agent {
             Ok(value) => value,
             Err(error) => {
                 self.last_run_status = dyson_harness::protocol::RunStatus::BudgetExceeded;
-                return StreamResult::Error(error);
+                return Err(error);
             }
         };
         config.max_tokens = max_output;
         self.pending_task_budget = Some(reservation);
         if let Err(error) = self.tool_context.harness.checkpoint() {
             self.pending_task_budget.take();
-            return StreamResult::Error(error);
+            return Err(error);
         }
+        Ok(config)
+    }
+
+    fn apply_llm_recovery(&mut self, action: LlmRecovery, recovered_this_turn: &mut bool) {
+        let user_msg = self.pop_last_message();
+        match action {
+            LlmRecovery::RetryWithoutTools => {
+                tracing::warn!("controller requested retry without tools");
+                self.disable_tools();
+                self.strip_tool_history();
+            }
+            LlmRecovery::RetryWithoutImages => {
+                tracing::warn!("controller requested retry without images");
+                self.strip_images();
+            }
+            LlmRecovery::GiveUp => unreachable!(),
+        }
+        if let Some(msg) = user_msg {
+            self.conversation.messages.push(msg);
+        }
+        *recovered_this_turn = true;
+    }
+
+    /// Stream an LLM response, invoking controller recovery on failure.
+    ///
+    /// Transient failures (429, overloaded, transport errors) are retried
+    /// *inside* the `LlmClient` by `RetryingLlmClient` with exponential
+    /// backoff — by the time an error reaches this function, the client
+    /// has already exhausted its retries.  All that's left for this layer
+    /// is to ask the controller whether a non-retryable error (e.g. "model
+    /// doesn't support tools") should trigger a `RetryWithoutTools` or
+    /// `RetryWithoutImages` recovery.
+    async fn stream_with_retry(
+        &mut self,
+        skill_fragments: &str,
+        recovered_this_turn: &mut bool,
+        output: &mut dyn Output,
+    ) -> StreamResult {
+        // The agent's own sliding-window limiter is not a provider error:
+        // we know locally when the window frees, so wait it out (bounded)
+        // instead of hard-failing the whole turn.  Provider-side 429s are
+        // handled separately by RetryingLlmClient.
+        let client_handle = self.client.clone();
+        let client = match acquire_rate_limited_client(
+            &client_handle,
+            &self.tool_context.cancellation,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => return StreamResult::Error(e),
+        };
+
+        let config = match self.reserve_stream_budget(skill_fragments) {
+            Ok(config) => config,
+            Err(error) => return StreamResult::Error(error),
+        };
+        let tools_for_llm = self.tool_registry.definitions_for_llm();
         // CLI providers call these instances outside this loop (through
         // the in-process MCP server), so hand them sandbox-gated handles.
         let forwarded_tools = crate::sandbox::gate_tools(&self.tool_registry.tools, &self.sandbox);
@@ -1073,23 +1112,7 @@ impl Agent {
             return StreamResult::Error(err);
         }
 
-        let user_msg = self.pop_last_message();
-        match action {
-            LlmRecovery::RetryWithoutTools => {
-                tracing::warn!("controller requested retry without tools");
-                self.disable_tools();
-                self.strip_tool_history();
-            }
-            LlmRecovery::RetryWithoutImages => {
-                tracing::warn!("controller requested retry without images");
-                self.strip_images();
-            }
-            LlmRecovery::GiveUp => unreachable!(),
-        }
-        if let Some(msg) = user_msg {
-            self.conversation.messages.push(msg);
-        }
-        *recovered_this_turn = true;
+        self.apply_llm_recovery(action, recovered_this_turn);
         StreamResult::Recovered(err)
     }
 
@@ -1108,6 +1131,51 @@ impl Agent {
                 tool_calls = tool_calls.len(),
                 "assistant response (no text)"
             );
+        }
+    }
+}
+
+async fn acquire_rate_limited_client<'a>(
+    client: &'a super::rate_limiter::RateLimitedHandle<Box<dyn crate::llm::LlmClient>>,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<super::rate_limiter::RateLimitGuard<'a, Box<dyn crate::llm::LlmClient>>> {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        match client.access() {
+            Ok(c) => return Ok(c),
+            Err(dyson_core::error::DysonError::RateLimit { limit, window_secs }) => {
+                // The oldest event ages out of the sliding window
+                // after at most `window_secs`, so a bound of one
+                // full window (plus slack, capped for sanity)
+                // guarantees a slot frees — unless another caller
+                // keeps stealing it, at which point we give up.
+                let max_wait = std::time::Duration::from_secs(window_secs.max(1))
+                    .saturating_add(std::time::Duration::from_secs(1))
+                    .min(std::time::Duration::from_secs(300));
+                if waited >= max_wait {
+                    return Err(dyson_core::error::DysonError::RateLimit { limit, window_secs });
+                }
+                let poll = std::time::Duration::from_millis(
+                    (window_secs.saturating_mul(1000) / 10).clamp(50, 1000),
+                );
+                tracing::info!(
+                    window_secs,
+                    waited_ms = waited.as_millis() as u64,
+                    "self-imposed rate limit hit — waiting for the window to free"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(poll) => {}
+                    _ = cancellation.cancelled() => {
+                        tracing::info!("rate-limit wait interrupted — agent cancelled");
+                        return Err(dyson_core::error::DysonError::RateLimit {
+                            limit,
+                            window_secs,
+                        });
+                    }
+                }
+                waited += poll;
+            }
+            Err(e) => return Err(e),
         }
     }
 }

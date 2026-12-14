@@ -380,6 +380,102 @@ impl McpHttpServer {
         Ok((port, handle, token))
     }
 
+    async fn authorize_http_request(
+        &self,
+        req: &Request<hyper::body::Incoming>,
+    ) -> std::result::Result<(), Box<Response<Full<Bytes>>>> {
+        if req.method() != hyper::Method::POST || req.uri().path() != "/mcp" {
+            return Err(Box::new(json_response(
+                StatusCode::NOT_FOUND,
+                &serde_json::json!({
+                    "error": "not found"
+                }),
+            )));
+        }
+
+        // Authenticate the request via the Auth trait.
+        if self.auth.validate_request(req.headers()).await.is_err() {
+            tracing::warn!("MCP server: rejected unauthorized request");
+            return Err(Box::new(json_response(
+                StatusCode::UNAUTHORIZED,
+                &serde_json::json!({
+                    "error": "unauthorized"
+                }),
+            )));
+        }
+
+        Ok(())
+    }
+
+    async fn read_bounded_body(
+        req: Request<hyper::body::Incoming>,
+    ) -> std::result::Result<Bytes, Box<Response<Full<Bytes>>>> {
+        // Read the full request body with a size limit.
+        //
+        // MCP requests are small (tool arguments are typically a few KB at
+        // most) so buffering the entire body is fine.  The size check
+        // prevents a misbehaving client from sending gigabytes and causing
+        // OOM.
+        const MAX_REQUEST_BODY: usize = 10 * 1024 * 1024; // 10 MB
+
+        if let Some(content_length) = req.headers().get("content-length")
+            && let Ok(len) = content_length.to_str().unwrap_or("0").parse::<usize>()
+            && len > MAX_REQUEST_BODY
+        {
+            tracing::warn!(
+                content_length = len,
+                "MCP server: rejecting oversized request"
+            );
+            return Err(Box::new(json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({
+                    "error": "request body too large"
+                }),
+            )));
+        }
+
+        // `Limited` stops reading once the cap is crossed, so a chunked
+        // body with no (or a lying) Content-Length cannot be buffered
+        // past MAX_REQUEST_BODY before the check fires.
+        match http_body_util::Limited::new(req.into_body(), MAX_REQUEST_BODY)
+            .collect()
+            .await
+        {
+            Ok(collected) => Ok(collected.to_bytes()),
+            Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+                tracing::warn!("MCP server: rejecting oversized request body");
+                Err(Box::new(json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({
+                        "error": "request body too large"
+                    }),
+                )))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "MCP server: failed to read request body");
+                Err(Box::new(json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({
+                        "error": "failed to read body"
+                    }),
+                )))
+            }
+        }
+    }
+
+    fn parse_json_rpc_body(
+        body: &[u8],
+    ) -> std::result::Result<serde_json::Value, Box<Response<Full<Bytes>>>> {
+        // Parse the JSON-RPC request envelope.
+        serde_json::from_slice(body).map_err(|e| {
+            tracing::warn!(error = %e, "MCP server: invalid JSON");
+            Box::new(json_response(
+                StatusCode::BAD_REQUEST,
+                &json_rpc_wire(&JsonRpcResponse::rpc_error(None, -32700, "Parse error")),
+            ))
+        })
+    }
+
     /// Route an incoming HTTP request to the JSON-RPC dispatcher.
     ///
     /// ## Request validation
@@ -407,88 +503,16 @@ impl McpHttpServer {
     ///   (per JSON-RPC spec, transport errors use HTTP status codes, but
     ///   application errors are returned in the JSON-RPC response)
     async fn handle_request(&self, req: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
-        if req.method() != hyper::Method::POST || req.uri().path() != "/mcp" {
-            return json_response(
-                StatusCode::NOT_FOUND,
-                &serde_json::json!({
-                    "error": "not found"
-                }),
-            );
+        if let Err(resp) = self.authorize_http_request(&req).await {
+            return *resp;
         }
-
-        // Authenticate the request via the Auth trait.
-        if self.auth.validate_request(req.headers()).await.is_err() {
-            tracing::warn!("MCP server: rejected unauthorized request");
-            return json_response(
-                StatusCode::UNAUTHORIZED,
-                &serde_json::json!({
-                    "error": "unauthorized"
-                }),
-            );
-        }
-
-        // Read the full request body with a size limit.
-        //
-        // MCP requests are small (tool arguments are typically a few KB at
-        // most) so buffering the entire body is fine.  The size check
-        // prevents a misbehaving client from sending gigabytes and causing
-        // OOM.
-        const MAX_REQUEST_BODY: usize = 10 * 1024 * 1024; // 10 MB
-
-        if let Some(content_length) = req.headers().get("content-length")
-            && let Ok(len) = content_length.to_str().unwrap_or("0").parse::<usize>()
-            && len > MAX_REQUEST_BODY
-        {
-            tracing::warn!(
-                content_length = len,
-                "MCP server: rejecting oversized request"
-            );
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &serde_json::json!({
-                    "error": "request body too large"
-                }),
-            );
-        }
-
-        // `Limited` stops reading once the cap is crossed, so a chunked
-        // body with no (or a lying) Content-Length cannot be buffered
-        // past MAX_REQUEST_BODY before the check fires.
-        let body = match http_body_util::Limited::new(req.into_body(), MAX_REQUEST_BODY)
-            .collect()
-            .await
-        {
-            Ok(collected) => collected.to_bytes(),
-            Err(e) if e.is::<http_body_util::LengthLimitError>() => {
-                tracing::warn!("MCP server: rejecting oversized request body");
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    &serde_json::json!({
-                        "error": "request body too large"
-                    }),
-                );
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "MCP server: failed to read request body");
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    &serde_json::json!({
-                        "error": "failed to read body"
-                    }),
-                );
-            }
+        let body = match Self::read_bounded_body(req).await {
+            Ok(body) => body,
+            Err(resp) => return *resp,
         };
-
-        // Parse the JSON-RPC request envelope.
-        let json: serde_json::Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(error = %e, "MCP server: invalid JSON");
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    &json_rpc_wire(&JsonRpcResponse::rpc_error(None, -32700, "Parse error")),
-                );
-            }
+        let json = match Self::parse_json_rpc_body(&body) {
+            Ok(json) => json,
+            Err(resp) => return *resp,
         };
 
         // Extract the standard JSON-RPC 2.0 fields.

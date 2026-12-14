@@ -88,16 +88,6 @@ pub async fn process_stream(
     output: &mut dyn Output,
 ) -> Result<(Message, Vec<ToolCall>, usize, StopReason)> {
     let mut assembly = StreamAssembly::new();
-    let mut tool_calls: Vec<ToolCall> = Vec::with_capacity(4);
-
-    // Timing, token counting, and stop reason tracking.
-    let stream_start = std::time::Instant::now();
-    let mut first_token_time: Option<std::time::Instant> = None;
-    let mut token_count: usize = 0;
-    let mut api_output_tokens: Option<usize> = None;
-    let mut typing_cleared = false;
-    let mut final_stop_reason = StopReason::EndTurn;
-    let mut saw_message_complete = false;
 
     tokio::pin!(stream);
 
@@ -105,196 +95,44 @@ pub async fn process_stream(
         let event = match event_result {
             Ok(event) => event,
             Err(e) => {
-                if !tool_calls.is_empty() {
-                    tracing::warn!(
-                        error = %e,
-                        tool_calls = tool_calls.len(),
-                        "stream failed after complete tool call; executing completed tool calls"
-                    );
-                    return assembly.finish(
-                        output,
-                        tool_calls,
-                        api_output_tokens,
-                        token_count,
-                        StopReason::ToolUse,
-                    );
-                }
-                return Err(e);
+                return assembly.finish_on_stream_error(
+                    e,
+                    "stream failed after complete tool call; executing completed tool calls",
+                    output,
+                );
             }
         };
 
         match event {
             StreamEvent::ThinkingDelta(text) => {
                 tracing::debug!(thinking = text, "model thinking");
-                if !typing_cleared {
-                    output.typing_indicator(false)?;
-                    typing_cleared = true;
-                }
-                // Stream reasoning to the controller as it arrives —
-                // the HTTP right-rail shows it live in a dedicated
-                // panel; terminal/telegram controllers drop it via the
-                // default no-op impl.  The one-time `I'm thinking …`
-                // text spam is gone now that controllers have a real
-                // channel for reasoning.
-                output.thinking_delta(&text)?;
-                assembly.current_thinking.push_str(&text);
+                assembly.append_thinking(&text, output)?;
             }
-
-            StreamEvent::TextDelta(text) => {
-                // Run through the <think> tag parser — some OpenAI-compat
-                // servers embed reasoning in <think>…</think> tags in the
-                // content field rather than using a separate field.
-                let segments = assembly.think_tag_parser.feed(&text);
-                for (is_thinking, segment) in segments {
-                    if is_thinking {
-                        tracing::debug!(thinking = segment, "model thinking (think tag)");
-                        if !typing_cleared {
-                            output.typing_indicator(false)?;
-                            typing_cleared = true;
-                        }
-                        // Same live-stream path as native ThinkingDelta
-                        // above; supports OpenAI-compat models that
-                        // embed reasoning in <think>…</think> tags.
-                        output.thinking_delta(&segment)?;
-                        assembly.current_thinking.push_str(&segment);
-                    } else {
-                        // Flush any accumulated thinking before text starts.
-                        assembly.flush_thinking();
-                        if first_token_time.is_none() {
-                            first_token_time = Some(std::time::Instant::now());
-                            let ttft_ms = first_token_time
-                                .unwrap()
-                                .duration_since(stream_start)
-                                .as_millis();
-                            tracing::info!(ttft_ms = ttft_ms, "first token received");
-                        }
-                        if !typing_cleared {
-                            output.typing_indicator(false)?;
-                            typing_cleared = true;
-                        }
-                        token_count += dyson_core::message::estimate_text_tokens(&segment);
-                        output.text_delta(&segment)?;
-                        assembly.current_text.push_str(&segment);
-                    }
-                }
-            }
-
+            StreamEvent::TextDelta(text) => assembly.handle_text_delta(&text, output)?,
             StreamEvent::ToolUseStart { ref id, ref name } => {
-                if !typing_cleared {
-                    output.typing_indicator(false)?;
-                    typing_cleared = true;
-                }
-                assembly.flush_thinking();
-                assembly.flush_text();
-                tracing::info!(tool = name, id = id, "tool call started");
-                // A provider can drop the stream while it is still
-                // generating tool input JSON.  Don't surface a running tool
-                // card until the tool call is complete enough to execute;
-                // otherwise the UI can show a tool as "started" even though
-                // Dyson has no valid input to run.
+                assembly.handle_tool_use_start(id, name, output)?;
             }
-
             StreamEvent::ToolUseInputDelta(_) => {}
-
             StreamEvent::ToolUseComplete { id, name, input } => {
-                if tracing::enabled!(tracing::Level::INFO) {
-                    let input_str = input.to_string();
-                    let input_preview = super::result_formatter::preview(&input_str, 500);
-                    tracing::info!(
-                        tool = name,
-                        id = id,
-                        input = input_preview,
-                        "tool call complete (from stream)"
-                    );
-                }
-                // Store in content_blocks (for the Message) and tool_calls
-                // (for execution).  Clone into content_blocks, move into
-                // tool_calls to avoid a second deep-copy of the input Value.
-                assembly.content_blocks.push(ContentBlock::ToolUse {
-                    id: id.clone(),
-                    name: name.clone(),
-                    input: input.clone(),
-                });
-                tool_calls.push(ToolCall { id, name, input });
-                if let Some(ToolCall { id, name, .. }) = tool_calls.last() {
-                    output.tool_use_start(id, name)?;
-                }
-                output.tool_use_complete()?;
+                assembly.handle_tool_use_complete(id, name, input, output)?;
             }
-
             StreamEvent::MessageComplete {
                 stop_reason,
                 output_tokens,
             } => {
-                saw_message_complete = true;
-                final_stop_reason = stop_reason;
-                api_output_tokens = output_tokens;
-                let elapsed = stream_start.elapsed();
-                let elapsed_ms = elapsed.as_millis();
-                // Prefer the API-reported token count; fall back to the
-                // rough whitespace estimate.
-                let final_tokens = output_tokens.unwrap_or(token_count);
-                let tok_per_sec = if elapsed.as_secs_f64() > 0.0 {
-                    final_tokens as f64 / elapsed.as_secs_f64()
-                } else {
-                    0.0
-                };
-                let ttft_ms = first_token_time
-                    .map(|t| t.duration_since(stream_start).as_millis())
-                    .unwrap_or(0);
-                tracing::info!(
-                    duration_ms = elapsed_ms,
-                    ttft_ms = ttft_ms,
-                    tokens = final_tokens,
-                    tok_per_sec = format!("{tok_per_sec:.1}"),
-                    tool_calls = tool_calls.len(),
-                    "stream complete"
-                );
-                assembly.flush_pending_think_tags(output)?;
-                assembly.flush_thinking();
-                assembly.flush_text();
+                assembly.handle_message_complete(stop_reason, output_tokens, output)?;
             }
-
             StreamEvent::Error(e) => {
-                if !tool_calls.is_empty() {
-                    tracing::warn!(
-                        error = %e,
-                        tool_calls = tool_calls.len(),
-                        "stream error after complete tool call; executing completed tool calls"
-                    );
-                    return assembly.finish(
-                        output,
-                        tool_calls,
-                        api_output_tokens,
-                        token_count,
-                        StopReason::ToolUse,
-                    );
-                }
-                return Err(e);
+                return assembly.finish_on_stream_error(
+                    e,
+                    "stream error after complete tool call; executing completed tool calls",
+                    output,
+                );
             }
         }
     }
 
-    if !saw_message_complete && tool_calls.is_empty() {
-        return Err(dyson_core::error::DysonError::Llm(
-            "LLM stream ended without a terminal MessageComplete event".to_string(),
-        ));
-    }
-    if !saw_message_complete {
-        tracing::warn!(
-            tool_calls = tool_calls.len(),
-            "LLM stream ended without terminal event after complete tool calls"
-        );
-        final_stop_reason = StopReason::ToolUse;
-    }
-
-    assembly.finish(
-        output,
-        tool_calls,
-        api_output_tokens,
-        token_count,
-        final_stop_reason,
-    )
+    assembly.finish_after_eof(output)
 }
 
 // ---------------------------------------------------------------------------
@@ -306,6 +144,14 @@ struct StreamAssembly {
     current_text: String,
     current_thinking: String,
     think_tag_parser: ThinkTagParser,
+    tool_calls: Vec<ToolCall>,
+    stream_start: std::time::Instant,
+    first_token_time: Option<std::time::Instant>,
+    token_count: usize,
+    api_output_tokens: Option<usize>,
+    typing_cleared: bool,
+    final_stop_reason: StopReason,
+    saw_message_complete: bool,
 }
 
 impl StreamAssembly {
@@ -315,7 +161,195 @@ impl StreamAssembly {
             current_text: String::new(),
             current_thinking: String::new(),
             think_tag_parser: ThinkTagParser::new(),
+            tool_calls: Vec::with_capacity(4),
+            stream_start: std::time::Instant::now(),
+            first_token_time: None,
+            token_count: 0,
+            api_output_tokens: None,
+            typing_cleared: false,
+            final_stop_reason: StopReason::EndTurn,
+            saw_message_complete: false,
         }
+    }
+
+    fn clear_typing(&mut self, output: &mut dyn Output) -> Result<()> {
+        if !self.typing_cleared {
+            output.typing_indicator(false)?;
+            self.typing_cleared = true;
+        }
+        Ok(())
+    }
+
+    fn append_thinking(&mut self, text: &str, output: &mut dyn Output) -> Result<()> {
+        self.clear_typing(output)?;
+        // Stream reasoning to the controller as it arrives —
+        // the HTTP right-rail shows it live in a dedicated
+        // panel; terminal/telegram controllers drop it via the
+        // default no-op impl.  The one-time `I'm thinking …`
+        // text spam is gone now that controllers have a real
+        // channel for reasoning.
+        output.thinking_delta(text)?;
+        self.current_thinking.push_str(text);
+        Ok(())
+    }
+
+    fn handle_text_delta(&mut self, text: &str, output: &mut dyn Output) -> Result<()> {
+        // Run through the <think> tag parser — some OpenAI-compat
+        // servers embed reasoning in <think>…</think> tags in the
+        // content field rather than using a separate field.
+        let segments = self.think_tag_parser.feed(text);
+        for (is_thinking, segment) in segments {
+            if is_thinking {
+                tracing::debug!(thinking = segment, "model thinking (think tag)");
+                // Same live-stream path as native ThinkingDelta
+                // above; supports OpenAI-compat models that
+                // embed reasoning in <think>…</think> tags.
+                self.append_thinking(&segment, output)?;
+            } else {
+                self.append_text_segment(&segment, output)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_text_segment(&mut self, segment: &str, output: &mut dyn Output) -> Result<()> {
+        // Flush any accumulated thinking before text starts.
+        self.flush_thinking();
+        if self.first_token_time.is_none() {
+            let now = std::time::Instant::now();
+            self.first_token_time = Some(now);
+            let ttft_ms = now.duration_since(self.stream_start).as_millis();
+            tracing::info!(ttft_ms = ttft_ms, "first token received");
+        }
+        self.clear_typing(output)?;
+        self.token_count += dyson_core::message::estimate_text_tokens(segment);
+        output.text_delta(segment)?;
+        self.current_text.push_str(segment);
+        Ok(())
+    }
+
+    fn handle_tool_use_start(
+        &mut self,
+        id: &str,
+        name: &str,
+        output: &mut dyn Output,
+    ) -> Result<()> {
+        self.clear_typing(output)?;
+        self.flush_thinking();
+        self.flush_text();
+        tracing::info!(tool = name, id = id, "tool call started");
+        // A provider can drop the stream while it is still
+        // generating tool input JSON.  Don't surface a running tool
+        // card until the tool call is complete enough to execute;
+        // otherwise the UI can show a tool as "started" even though
+        // Dyson has no valid input to run.
+        Ok(())
+    }
+
+    fn handle_tool_use_complete(
+        &mut self,
+        id: String,
+        name: String,
+        input: serde_json::Value,
+        output: &mut dyn Output,
+    ) -> Result<()> {
+        if tracing::enabled!(tracing::Level::INFO) {
+            let input_str = input.to_string();
+            let input_preview = super::result_formatter::preview(&input_str, 500);
+            tracing::info!(
+                tool = name,
+                id = id,
+                input = input_preview,
+                "tool call complete (from stream)"
+            );
+        }
+        // Store in content_blocks (for the Message) and tool_calls
+        // (for execution).  Clone into content_blocks, move into
+        // tool_calls to avoid a second deep-copy of the input Value.
+        self.content_blocks.push(ContentBlock::ToolUse {
+            id: id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        });
+        self.tool_calls.push(ToolCall { id, name, input });
+        if let Some(ToolCall { id, name, .. }) = self.tool_calls.last() {
+            output.tool_use_start(id, name)?;
+        }
+        output.tool_use_complete()
+    }
+
+    fn handle_message_complete(
+        &mut self,
+        stop_reason: StopReason,
+        output_tokens: Option<usize>,
+        output: &mut dyn Output,
+    ) -> Result<()> {
+        self.saw_message_complete = true;
+        self.final_stop_reason = stop_reason;
+        self.api_output_tokens = output_tokens;
+        let elapsed = self.stream_start.elapsed();
+        let elapsed_ms = elapsed.as_millis();
+        // Prefer the API-reported token count; fall back to the
+        // rough whitespace estimate.
+        let final_tokens = output_tokens.unwrap_or(self.token_count);
+        let tok_per_sec = if elapsed.as_secs_f64() > 0.0 {
+            final_tokens as f64 / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
+        let ttft_ms = self
+            .first_token_time
+            .map(|t| t.duration_since(self.stream_start).as_millis())
+            .unwrap_or(0);
+        tracing::info!(
+            duration_ms = elapsed_ms,
+            ttft_ms = ttft_ms,
+            tokens = final_tokens,
+            tok_per_sec = format!("{tok_per_sec:.1}"),
+            tool_calls = self.tool_calls.len(),
+            "stream complete"
+        );
+        self.flush_pending_think_tags(output)?;
+        self.flush_thinking();
+        self.flush_text();
+        Ok(())
+    }
+
+    fn finish_on_stream_error(
+        self,
+        error: dyson_core::error::DysonError,
+        message: &str,
+        output: &mut dyn Output,
+    ) -> Result<(Message, Vec<ToolCall>, usize, StopReason)> {
+        if !self.tool_calls.is_empty() {
+            tracing::warn!(
+                error = %error,
+                tool_calls = self.tool_calls.len(),
+                "{message}"
+            );
+            return self.finish(output, StopReason::ToolUse);
+        }
+        Err(error)
+    }
+
+    fn finish_after_eof(
+        mut self,
+        output: &mut dyn Output,
+    ) -> Result<(Message, Vec<ToolCall>, usize, StopReason)> {
+        if !self.saw_message_complete && self.tool_calls.is_empty() {
+            return Err(dyson_core::error::DysonError::Llm(
+                "LLM stream ended without a terminal MessageComplete event".to_string(),
+            ));
+        }
+        if !self.saw_message_complete {
+            tracing::warn!(
+                tool_calls = self.tool_calls.len(),
+                "LLM stream ended without terminal event after complete tool calls"
+            );
+            self.final_stop_reason = StopReason::ToolUse;
+        }
+        let stop_reason = self.final_stop_reason;
+        self.finish(output, stop_reason)
     }
 
     /// If there's accumulated text, push it as a ContentBlock and clear the buffer.
@@ -351,17 +385,14 @@ impl StreamAssembly {
     fn finish(
         mut self,
         output: &mut dyn Output,
-        tool_calls: Vec<ToolCall>,
-        api_output_tokens: Option<usize>,
-        token_count: usize,
         stop_reason: StopReason,
     ) -> Result<(Message, Vec<ToolCall>, usize, StopReason)> {
         self.flush_pending_think_tags(output)?;
         self.flush_thinking();
         self.flush_text();
         let message = Message::assistant(self.content_blocks);
-        let final_token_count = api_output_tokens.unwrap_or(token_count);
-        Ok((message, tool_calls, final_token_count, stop_reason))
+        let final_token_count = self.api_output_tokens.unwrap_or(self.token_count);
+        Ok((message, self.tool_calls, final_token_count, stop_reason))
     }
 }
 

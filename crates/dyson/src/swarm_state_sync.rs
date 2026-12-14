@@ -738,43 +738,21 @@ impl StateSyncWorker {
         }
     }
 
-    async fn sync_once(&mut self, config: &StateSyncConfig) -> FlushResult {
+    async fn sync_changed_files(
+        &mut self,
+        config: &StateSyncConfig,
+        files: Vec<FileSnapshot>,
+        max_bytes: u64,
+        is_cyber: bool,
+    ) -> (u64, u64) {
         let mut pushed = 0u64;
         let mut failed = 0u64;
-        let is_cyber = self.cyber.is_some();
-        let max_bytes = self.max_file_bytes();
-        // The recursive directory walk is synchronous fs work — run it on
-        // the blocking pool so a big tree doesn't stall the async runtime
-        // every 5 seconds.
-        let roots = self.roots.clone();
-        let files = match tokio::task::spawn_blocking(move || collect_files(&roots)).await {
-            Ok(files) => files,
-            Err(e) => {
-                tracing::warn!(error = %e, "state-sync: file walk task failed");
-                return FlushResult {
-                    configured: true,
-                    pushed: 0,
-                    failed: 1,
-                    diverged: self
-                        .cyber
-                        .as_ref()
-                        .map(|t| t.diverged_paths())
-                        .unwrap_or_default(),
-                    fully_mirrored: false,
-                };
-            }
-        };
-        let current_keys: BTreeSet<String> = files.iter().map(|file| file.key.clone()).collect();
-
         for file in files {
             if self.sent.get(&file.key) == Some(&file.stamp) {
                 self.retry.remove(&file.key);
                 continue;
             }
-            if file.stamp.len > max_bytes {
-                continue;
-            }
-            if !self.eligible(&file.key, Some(file.stamp)) {
+            if file.stamp.len > max_bytes || !self.eligible(&file.key, Some(file.stamp)) {
                 continue;
             }
             let Ok(bytes) = tokio::fs::read(&file.abs_path).await else {
@@ -809,7 +787,17 @@ impl StateSyncWorker {
                 self.sent.insert(file.key, file.stamp);
             }
         }
+        (pushed, failed)
+    }
 
+    async fn sync_deleted_files(
+        &mut self,
+        config: &StateSyncConfig,
+        current_keys: &BTreeSet<String>,
+        is_cyber: bool,
+    ) -> (u64, u64) {
+        let mut pushed = 0u64;
+        let mut failed = 0u64;
         let stale: Vec<String> = self
             .sent
             .keys()
@@ -875,6 +863,43 @@ impl StateSyncWorker {
                 }
             }
         }
+        (pushed, failed)
+    }
+
+    async fn sync_once(&mut self, config: &StateSyncConfig) -> FlushResult {
+        let is_cyber = self.cyber.is_some();
+        let max_bytes = self.max_file_bytes();
+        // The recursive directory walk is synchronous fs work — run it on
+        // the blocking pool so a big tree doesn't stall the async runtime
+        // every 5 seconds.
+        let roots = self.roots.clone();
+        let files = match tokio::task::spawn_blocking(move || collect_files(&roots)).await {
+            Ok(files) => files,
+            Err(e) => {
+                tracing::warn!(error = %e, "state-sync: file walk task failed");
+                return FlushResult {
+                    configured: true,
+                    pushed: 0,
+                    failed: 1,
+                    diverged: self
+                        .cyber
+                        .as_ref()
+                        .map(|t| t.diverged_paths())
+                        .unwrap_or_default(),
+                    fully_mirrored: false,
+                };
+            }
+        };
+        let current_keys: BTreeSet<String> = files.iter().map(|file| file.key.clone()).collect();
+
+        let (mut pushed, mut failed) = self
+            .sync_changed_files(config, files, max_bytes, is_cyber)
+            .await;
+        let (deleted_pushed, deleted_failed) = self
+            .sync_deleted_files(config, &current_keys, is_cyber)
+            .await;
+        pushed += deleted_pushed;
+        failed += deleted_failed;
 
         // Cyber mode: project Strix and Mantis SQLite native histories into
         // the `chats` namespace using `dyson-native-history`.
@@ -906,6 +931,63 @@ impl StateSyncWorker {
         }
     }
 
+    async fn push_native_history_sessions(
+        &mut self,
+        config: &StateSyncConfig,
+        tracker: &CyberSyncTracker,
+        db: &Path,
+        stamp: SystemTime,
+        rel_prefix: &str,
+        sessions: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) -> (u64, u64) {
+        let mut pushed = 0u64;
+        let mut failed = 0u64;
+        for (session, bytes) in sessions {
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > CYBER_MAX_SYNC_FILE_BYTES {
+                continue;
+            }
+            let source_path = db.join(&session);
+            if self
+                .native_seen
+                .get(&source_path)
+                .is_some_and(|prior| *prior >= stamp)
+            {
+                continue;
+            }
+            let rel_path = format!("{rel_prefix}/{session}.jsonl");
+            let key = format!("chats:{rel_path}");
+            let snapshot = FileSnapshot {
+                key: key.clone(),
+                namespace: "chats",
+                rel_path: rel_path.clone(),
+                abs_path: source_path.clone(),
+                stamp: FileStamp {
+                    len: bytes.len() as u64,
+                    modified_ns: stamp
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0),
+                },
+                mime: Some("application/x-ndjson"),
+            };
+            match post_state_file(config, &snapshot, Some(&bytes), false, true).await {
+                PushOutcome::Accepted => {
+                    pushed += 1;
+                    tracker.record_accepted("chats", &key, &rel_path, Some(&bytes));
+                    self.native_seen.insert(source_path, stamp);
+                }
+                PushOutcome::Diverged => {
+                    tracker.record_diverged("chats", &key, &rel_path);
+                    self.native_seen.insert(source_path, stamp);
+                }
+                PushOutcome::Rejected | PushOutcome::Transient => {
+                    failed += 1;
+                }
+            }
+        }
+        (pushed, failed)
+    }
+
     async fn sync_cyber_native_histories(
         &mut self,
         config: &StateSyncConfig,
@@ -915,88 +997,27 @@ impl StateSyncWorker {
         let mut pushed = 0u64;
         let mut failed = 0u64;
         let ws = workspace.to_path_buf();
-        let discovered = tokio::task::spawn_blocking(move || {
-            let strix: Vec<_> = dyson_native_history::strix_databases(&ws)
-                .into_iter()
-                .filter_map(|found| {
-                    let rel = found
-                        .dir
-                        .strip_prefix(&ws)
-                        .ok()?
-                        .to_str()?
-                        .replace('/', "_");
-                    Some((found.db, rel, found.stamp))
-                })
-                .collect();
-            let mantis: Vec<_> = dyson_native_history::mantis_databases(&ws)
-                .into_iter()
-                .filter_map(|found| {
-                    let rel = found.dir.strip_prefix(&ws).ok()?.to_str()?.to_owned();
-                    let run_key = format!("run-{}", hex::encode(Sha256::digest(rel.as_bytes())));
-                    let source = found
-                        .db
-                        .strip_prefix(&ws)
-                        .unwrap_or(&found.db)
-                        .to_string_lossy()
-                        .into_owned();
-                    Some((found.db, run_key, source, found.stamp))
-                })
-                .collect();
-            (strix, mantis)
-        })
-        .await;
-        let Ok((strix_dbs, mantis_dbs)) = discovered else {
+        let Ok((strix_dbs, mantis_dbs)) =
+            tokio::task::spawn_blocking(move || discover_native_history_databases(&ws)).await
+        else {
             return (0, 1);
         };
 
         for (db, run, stamp) in strix_dbs {
             match dyson_native_history::strix::read_projection(&db).await {
                 Ok(sessions) => {
-                    for (agent, bytes) in sessions {
-                        if u64::try_from(bytes.len()).unwrap_or(u64::MAX)
-                            > CYBER_MAX_SYNC_FILE_BYTES
-                        {
-                            continue;
-                        }
-                        let source_path = db.join(&agent);
-                        if self
-                            .native_seen
-                            .get(&source_path)
-                            .is_some_and(|prior| *prior >= stamp)
-                        {
-                            continue;
-                        }
-                        let rel_path = format!("strix/{run}/{agent}.jsonl");
-                        let key = format!("chats:{rel_path}");
-                        let snapshot = FileSnapshot {
-                            key: key.clone(),
-                            namespace: "chats",
-                            rel_path: rel_path.clone(),
-                            abs_path: source_path.clone(),
-                            stamp: FileStamp {
-                                len: bytes.len() as u64,
-                                modified_ns: stamp
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_nanos())
-                                    .unwrap_or(0),
-                            },
-                            mime: Some("application/x-ndjson"),
-                        };
-                        match post_state_file(config, &snapshot, Some(&bytes), false, true).await {
-                            PushOutcome::Accepted => {
-                                pushed += 1;
-                                tracker.record_accepted("chats", &key, &rel_path, Some(&bytes));
-                                self.native_seen.insert(source_path, stamp);
-                            }
-                            PushOutcome::Diverged => {
-                                tracker.record_diverged("chats", &key, &rel_path);
-                                self.native_seen.insert(source_path, stamp);
-                            }
-                            PushOutcome::Rejected | PushOutcome::Transient => {
-                                failed += 1;
-                            }
-                        }
-                    }
+                    let (p, f) = self
+                        .push_native_history_sessions(
+                            config,
+                            tracker,
+                            &db,
+                            stamp,
+                            &format!("strix/{run}"),
+                            sessions,
+                        )
+                        .await;
+                    pushed += p;
+                    failed += f;
                 }
                 Err(error) => {
                     failed += 1;
@@ -1008,51 +1029,18 @@ impl StateSyncWorker {
         for (db, run, source, stamp) in mantis_dbs {
             match dyson_native_history::mantis::read_projection(&db, &source).await {
                 Ok(sessions) => {
-                    for (session, bytes) in sessions {
-                        if u64::try_from(bytes.len()).unwrap_or(u64::MAX)
-                            > CYBER_MAX_SYNC_FILE_BYTES
-                        {
-                            continue;
-                        }
-                        let source_path = db.join(&session);
-                        if self
-                            .native_seen
-                            .get(&source_path)
-                            .is_some_and(|prior| *prior >= stamp)
-                        {
-                            continue;
-                        }
-                        let rel_path = format!("mantis/{run}/{session}.jsonl");
-                        let key = format!("chats:{rel_path}");
-                        let snapshot = FileSnapshot {
-                            key: key.clone(),
-                            namespace: "chats",
-                            rel_path: rel_path.clone(),
-                            abs_path: source_path.clone(),
-                            stamp: FileStamp {
-                                len: bytes.len() as u64,
-                                modified_ns: stamp
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_nanos())
-                                    .unwrap_or(0),
-                            },
-                            mime: Some("application/x-ndjson"),
-                        };
-                        match post_state_file(config, &snapshot, Some(&bytes), false, true).await {
-                            PushOutcome::Accepted => {
-                                pushed += 1;
-                                tracker.record_accepted("chats", &key, &rel_path, Some(&bytes));
-                                self.native_seen.insert(source_path, stamp);
-                            }
-                            PushOutcome::Diverged => {
-                                tracker.record_diverged("chats", &key, &rel_path);
-                                self.native_seen.insert(source_path, stamp);
-                            }
-                            PushOutcome::Rejected | PushOutcome::Transient => {
-                                failed += 1;
-                            }
-                        }
-                    }
+                    let (p, f) = self
+                        .push_native_history_sessions(
+                            config,
+                            tracker,
+                            &db,
+                            stamp,
+                            &format!("mantis/{run}"),
+                            sessions,
+                        )
+                        .await;
+                    pushed += p;
+                    failed += f;
                 }
                 Err(error) => {
                     failed += 1;
@@ -1065,6 +1053,34 @@ impl StateSyncWorker {
     }
 }
 
+type StrixDbEntry = (PathBuf, String, SystemTime);
+type MantisDbEntry = (PathBuf, String, String, SystemTime);
+
+fn discover_native_history_databases(ws: &Path) -> (Vec<StrixDbEntry>, Vec<MantisDbEntry>) {
+    let strix: Vec<_> = dyson_native_history::strix_databases(ws)
+        .into_iter()
+        .filter_map(|found| {
+            let rel = found.dir.strip_prefix(ws).ok()?.to_str()?.replace('/', "_");
+            Some((found.db, rel, found.stamp))
+        })
+        .collect();
+    let mantis: Vec<_> = dyson_native_history::mantis_databases(ws)
+        .into_iter()
+        .filter_map(|found| {
+            let rel = found.dir.strip_prefix(ws).ok()?.to_str()?.to_owned();
+            let run_key = format!("run-{}", hex::encode(Sha256::digest(rel.as_bytes())));
+            let source = found
+                .db
+                .strip_prefix(ws)
+                .unwrap_or(&found.db)
+                .to_string_lossy()
+                .into_owned();
+            Some((found.db, run_key, source, found.stamp))
+        })
+        .collect();
+    (strix, mantis)
+}
+
 #[derive(Serialize)]
 struct StateFileUpload<'a> {
     namespace: &'a str,
@@ -1075,6 +1091,42 @@ struct StateFileUpload<'a> {
     deleted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     body_b64: Option<String>,
+}
+
+fn classify_non_success_upload(
+    file: &FileSnapshot,
+    status: reqwest::StatusCode,
+    deleted: bool,
+    cyber: bool,
+) -> PushOutcome {
+    if cyber && status == reqwest::StatusCode::CONFLICT {
+        tracing::warn!(
+            namespace = %file.namespace,
+            path = %file.rel_path,
+            "cyber state-sync: swarm refused diverged file (409)"
+        );
+        return PushOutcome::Diverged;
+    }
+    let error = format!("swarm rejected file push: {status}");
+    tracing::warn!(
+        status = %status,
+        namespace = %file.namespace,
+        path = %file.rel_path,
+        "state-sync: swarm rejected file push"
+    );
+    record_error(error);
+    if deleted
+        && matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+        )
+    {
+        PushOutcome::Accepted
+    } else if is_permanent_state_file_rejection(status) {
+        PushOutcome::Rejected
+    } else {
+        PushOutcome::Transient
+    }
 }
 
 async fn post_state_file(
@@ -1103,37 +1155,7 @@ async fn post_state_file(
             record_success();
             PushOutcome::Accepted
         }
-        Ok(resp) => {
-            let status = resp.status();
-            if cyber && status == reqwest::StatusCode::CONFLICT {
-                tracing::warn!(
-                    namespace = %file.namespace,
-                    path = %file.rel_path,
-                    "cyber state-sync: swarm refused diverged file (409)"
-                );
-                return PushOutcome::Diverged;
-            }
-            let error = format!("swarm rejected file push: {status}");
-            tracing::warn!(
-                status = %status,
-                namespace = %file.namespace,
-                path = %file.rel_path,
-                "state-sync: swarm rejected file push"
-            );
-            record_error(error);
-            if deleted
-                && matches!(
-                    status,
-                    reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
-                )
-            {
-                PushOutcome::Accepted
-            } else if is_permanent_state_file_rejection(status) {
-                PushOutcome::Rejected
-            } else {
-                PushOutcome::Transient
-            }
-        }
+        Ok(resp) => classify_non_success_upload(file, resp.status(), deleted, cyber),
         Err(e) => {
             let error = e.to_string();
             tracing::warn!(
