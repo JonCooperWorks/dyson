@@ -71,6 +71,11 @@ pub struct RunCheckpoint {
     observations: HashMap<String, (String, usize)>,
     pub(super) progress: super::r#loop::TurnProgress,
     warnings: Vec<String>,
+    /// What a failed run ended on, already sanitised for the wire. A failed
+    /// turn stores no agent message, so this is the only durable record of
+    /// why; the chat shows it under the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -200,7 +205,7 @@ impl RunCheckpoint {
         }
     }
     pub fn view(&self) -> serde_json::Value {
-        serde_json::json!({"run_id":self.cursor.run_id,"state":self.cursor.state,"answer_received":self.accepted_answer.is_some(),
+        serde_json::json!({"run_id":self.cursor.run_id,"state":self.cursor.state,"answer_received":self.accepted_answer.is_some(),"error":self.error,
             "iteration":self.cursor.iteration,"pending_tools":self.cursor.pending.iter().map(|c| serde_json::json!({"id":c.id,"name":c.name})).collect::<Vec<_>>()})
     }
 }
@@ -249,6 +254,7 @@ impl Agent {
             observations: HashMap::new(),
             progress: Default::default(),
             warnings: vec![],
+            error: None,
         });
         self.checkpoint_run()
     }

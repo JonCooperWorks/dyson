@@ -139,6 +139,9 @@ impl Agent {
             self.last_run_status,
             RunStatus::Paused | RunStatus::WaitingForInput
         ) && result.is_ok();
+        if let (Err(error), Some(record)) = (result, &mut self.continuation) {
+            record.error = Some(error.sanitized_message());
+        }
         let saved = if suspended {
             self.checkpoint_run()
         } else {

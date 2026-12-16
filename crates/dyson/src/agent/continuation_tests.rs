@@ -448,3 +448,62 @@ async fn resume_does_not_reset_iteration_limit_or_accept_changed_configuration()
     assert_eq!(outcome.status, protocol::RunStatus::IterationLimit);
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
+
+/// A failed turn stores no agent message, so the saved run is the only
+/// durable record of why it failed; the chat reads it from the run view.
+#[tokio::test]
+async fn a_failed_run_keeps_its_error_in_the_saved_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = store(dir.path());
+    let mut runner = agent(
+        storage.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        vec![vec![StreamEvent::Error(DysonError::Llm(
+            "no credits remaining".into(),
+        ))]],
+        false,
+    );
+    let outcome = runner
+        .run_detailed(
+            "hello",
+            &mut PauseOutput {
+                store: storage.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, protocol::RunStatus::Failed);
+    let view = RunCheckpoint::load(storage.as_ref(), "durable-test")
+        .unwrap()
+        .unwrap()
+        .view();
+    assert_eq!(view["state"]["status"], "failed");
+    assert!(
+        view["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("no credits remaining")),
+        "{view}"
+    );
+
+    // A run that completes carries none.
+    let mut runner = agent(
+        storage.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        vec![done()],
+        false,
+    );
+    runner
+        .run_detailed(
+            "again",
+            &mut PauseOutput {
+                store: storage.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let view = RunCheckpoint::load(storage.as_ref(), "durable-test")
+        .unwrap()
+        .unwrap()
+        .view();
+    assert!(view["error"].is_null(), "{view}");
+}

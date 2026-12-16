@@ -12,7 +12,7 @@
 import React, { useState, useEffect, useRef, useCallback, useLayoutEffect, Suspense, lazy } from 'react';
 import { Icon } from './icons.jsx';
 import { Turn, Composer, RunStatusStrip, EmptyState } from './turns.jsx';
-import { RunControls } from './run-controls.jsx';
+import { RunControls, failedRunError } from './run-controls.jsx';
 import { TopBar, LeftRail } from './views.jsx';
 import { CommandPalette } from './command-palette.jsx';
 import { useApi } from '../hooks/useApi.js';
@@ -643,7 +643,8 @@ function ConversationView({ conv, setConv, toolRef, setToolRef }) {
   const headTitle = trimmedAgent && trimmedAgent !== convTitle
     ? `${trimmedAgent} / ${convTitle}`
     : (trimmedAgent || convTitle);
-  const empty = session.liveTurns.length === 0 && !session.running;
+  const runError = failedRunError(savedRun, session);
+  const empty = session.liveTurns.length === 0 && !session.running && !runError;
 
   const onExport = () => client.exportConversation(conv).then(blob => downloadBlob(blob, `${conv}.sharegpt.json`))
     .catch(e => {
@@ -680,6 +681,10 @@ function ConversationView({ conv, setConv, toolRef, setToolRef }) {
                   reactionsOpen={session.openRating === i}
                   onToggleReactions={() => toggleReactions(i)}/>
           ))}
+          {runError ? (
+            <Turn turn={{ role: 'agent', ts: '', blocks: [{ type: 'error', message: runError }] }}
+                  tools={tools} chatId={conv}/>
+          ) : null}
         </div>
       </div>
       {showLatest && !empty && <div className="latest-wrap"><button className="btn latest-button" onClick={() => {

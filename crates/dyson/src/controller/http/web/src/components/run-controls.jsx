@@ -1,6 +1,21 @@
 import React from 'react';
 import { Icon } from './icons.jsx';
 
+// The error a failed run ended on, when the transcript does not already end
+// with it. A failed turn stores no agent message, so the error block the live
+// stream drew is lost the next time the transcript is loaded (the run poll
+// reloads it about a second later, and so does opening the chat again). The
+// saved run keeps the error; this says when to draw it under the transcript.
+export function failedRunError(run, session) {
+  if (!run || !session || session.running) return null;
+  if (run.state?.state !== 'finished' || run.state?.status !== 'failed' || !run.error) return null;
+  const turns = session.liveTurns || [];
+  const last = turns[turns.length - 1];
+  const tail = last?.blocks?.[last.blocks.length - 1];
+  if (last?.role === 'agent' && tail?.type === 'error') return null;
+  return run.error;
+}
+
 export function RunControls({ run, running, pending, onAction }) {
   if (!run || run.state?.state === 'finished') return null;
   const waiting = run.state?.state === 'waiting_for_input';
