@@ -106,5 +106,9 @@ describe('contextual Swarm links', () => {
     expect(mine.queryByText('Add credit in Swarm')).toBeNull();
     expect(isBalanceError('OpenRouter (402 Payment Required)')).toBe(true);
     expect(isBalanceError('Anthropic (529): Overloaded')).toBe(false);
+    // Swarm's own out-of-credit message links to its billing page.
+    expect(isBalanceError("You're out of credit. Add credit to keep going: https://swarm.example/#/settings/billing")).toBe(true);
+    // The owner's own provider account is out of credit: Swarm credit does not fix it.
+    expect(isBalanceError('LLM error: OpenAI: You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/.')).toBe(false);
   });
 });

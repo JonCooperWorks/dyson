@@ -702,8 +702,19 @@ function ArtefactShareControl({ block, chatId }) {
 // Swarm context, never to a URL inside the (agent-visible) message.
 const BALANCE_ERROR = /out of credit|payment required|\b402\b|insufficient (?:credit|balance|funds)|add credits?\b/i;
 
+// A provider reporting that the owner's own account with it is out of credit
+// (their key or their workload identity) names its own billing page. Swarm
+// credit does not fix that, so no Swarm link is offered. Swarm's own message
+// links to its `#/settings/billing`, which is not another provider's page.
+const BILLING_PAGE = /https?:\/\/\S*(?:billing|credits?)\S*/gi;
+
+function namesAnotherBillingPage(text) {
+  return (text.match(BILLING_PAGE) || []).some(url => !url.includes('#/settings/billing'));
+}
+
 export function isBalanceError(message) {
-  return BALANCE_ERROR.test(String(message || ''));
+  const text = String(message || '');
+  return BALANCE_ERROR.test(text) && !namesAnotherBillingPage(text);
 }
 
 function ErrorBlock({ block }) {

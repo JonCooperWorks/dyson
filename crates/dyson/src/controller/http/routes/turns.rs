@@ -1239,7 +1239,9 @@ async fn generate_title(
         // Reasoning models can spend hundreds of tokens on hidden
         // thinking before producing the short visible title.
         max_tokens: 1024,
-        temperature: Some(0.2),
+        // Current Claude and GPT models refuse a request that sets a
+        // temperature, so the title is asked for at the provider's default.
+        temperature: None,
         api_tool_injections: Vec::new(),
     };
     let system = "You create concise chat titles. Return only a short title, 2-6 words, with no quotes, markdown, or trailing punctuation.";
