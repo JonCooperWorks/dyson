@@ -66,6 +66,12 @@ pub struct FlushResult {
     pub pushed: u64,
     pub failed: u64,
     pub diverged: Vec<String>,
+    /// Files over the size cap, as `<namespace>/<path>`, sorted. They are
+    /// not mirrored; Swarm shows them and does not count the box mirrored.
+    pub oversize: Vec<String>,
+    /// Seconds since the Unix epoch when the pass that produced this ended;
+    /// 0 when no pass ran.
+    pub last_pass_at: i64,
     pub fully_mirrored: bool,
 }
 
@@ -378,6 +384,8 @@ pub async fn flush() -> FlushResult {
             pushed: 0,
             failed: 0,
             diverged: cyber_tracker().diverged_paths(),
+            oversize: Vec::new(),
+            last_pass_at: 0,
             fully_mirrored: configured,
         };
     };
@@ -389,6 +397,8 @@ pub async fn flush() -> FlushResult {
             pushed: 0,
             failed: 1,
             diverged: cyber_tracker().diverged_paths(),
+            oversize: Vec::new(),
+            last_pass_at: 0,
             fully_mirrored: false,
         };
     }
@@ -399,6 +409,8 @@ pub async fn flush() -> FlushResult {
             pushed: 0,
             failed: 1,
             diverged: cyber_tracker().diverged_paths(),
+            oversize: Vec::new(),
+            last_pass_at: 0,
             fully_mirrored: false,
         },
     }
@@ -583,6 +595,8 @@ pub fn spawn_worker_with_mode(
                         .as_ref()
                         .map(|t| t.diverged_paths())
                         .unwrap_or_default(),
+                    oversize: Vec::new(),
+                    last_pass_at: 0,
                     fully_mirrored: false,
                 }
             };
@@ -597,6 +611,23 @@ pub fn spawn_worker_with_mode(
 struct FileStamp {
     len: u64,
     modified_ns: u128,
+}
+
+/// Files the pass skips for size, as `<namespace>/<path>`, sorted.
+fn oversize_paths(files: &[FileSnapshot], max_bytes: u64) -> Vec<String> {
+    let mut out: Vec<String> = files
+        .iter()
+        .filter(|file| file.stamp.len > max_bytes)
+        .map(|file| format!("{}/{}", file.namespace, file.rel_path))
+        .collect();
+    out.sort();
+    out
+}
+
+fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[derive(Debug, Clone)]
@@ -886,11 +917,14 @@ impl StateSyncWorker {
                         .as_ref()
                         .map(|t| t.diverged_paths())
                         .unwrap_or_default(),
+                    oversize: Vec::new(),
+                    last_pass_at: 0,
                     fully_mirrored: false,
                 };
             }
         };
         let current_keys: BTreeSet<String> = files.iter().map(|file| file.key.clone()).collect();
+        let oversize = oversize_paths(&files, max_bytes);
 
         let (mut pushed, mut failed) = self
             .sync_changed_files(config, files, max_bytes, is_cyber)
@@ -922,12 +956,15 @@ impl StateSyncWorker {
             .as_ref()
             .map(|t| t.diverged_paths())
             .unwrap_or_default();
+        let fully_mirrored = failed == 0 && oversize.is_empty();
         FlushResult {
             configured: true,
             pushed,
             failed,
             diverged,
-            fully_mirrored: failed == 0,
+            oversize,
+            last_pass_at: now_epoch_secs(),
+            fully_mirrored,
         }
     }
 
@@ -1371,6 +1408,32 @@ fn ns_to_secs(ns: u128) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn oversize_paths_lists_only_files_over_the_cap_sorted() {
+        let snap = |namespace: &'static str, rel: &str, len: u64| FileSnapshot {
+            key: format!("{namespace}/{rel}"),
+            namespace,
+            rel_path: rel.to_owned(),
+            abs_path: PathBuf::from(rel),
+            stamp: FileStamp {
+                len,
+                modified_ns: 0,
+            },
+            mime: None,
+        };
+        let files = vec![
+            snap("workspace", "z.md", 11),
+            snap("chats", "a/b.jsonl", 10),
+            snap("chats", "c.jsonl", 12),
+        ];
+        assert_eq!(
+            oversize_paths(&files, 10),
+            vec!["chats/c.jsonl".to_owned(), "workspace/z.md".to_owned()]
+        );
+        assert!(oversize_paths(&files, 12).is_empty());
+    }
+
     use super::*;
     use serde_json::Value;
     use wiremock::matchers::{header, method, path};
