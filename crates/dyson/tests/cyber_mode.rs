@@ -397,7 +397,7 @@ async fn cyber_mode_off_has_no_cyber_routes_and_unchanged_tools() {
             "ordinary Dyson must still register '{expected}', got: {names:?}"
         );
     }
-    for cyber_only in ["strix_scan", "list_runs", "board_status"] {
+    for cyber_only in ["strix_scan", "openhack", "list_runs", "board_status"] {
         assert!(
             !names.contains(cyber_only),
             "ordinary Dyson must NOT register cyber tool '{cyber_only}'"
@@ -661,6 +661,7 @@ async fn cyber_model_cannot_set_privileged_request_fields() {
     write_executable(&launchers, "strix", "#!/bin/sh\necho SHOULD_NOT_RUN\n");
     write_executable(&launchers, "apitest", "#!/bin/sh\necho SHOULD_NOT_RUN\n");
     write_executable(&launchers, "mantis", "#!/bin/sh\necho SHOULD_NOT_RUN\n");
+    write_executable(&launchers, "openhack", "#!/bin/sh\necho SHOULD_NOT_RUN\n");
 
     let settings = make_base_settings(dir.path(), true, Some(&launchers));
     let cyber = CyberRuntime::start(&settings, Some(ready_mirror_source()), None)
@@ -717,6 +718,20 @@ async fn cyber_model_cannot_set_privileged_request_fields() {
                     "resume_from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 }),
             },
+            StreamEvent::ToolUseStart {
+                id: "call_openhack".into(),
+                name: "openhack".into(),
+            },
+            StreamEvent::ToolUseComplete {
+                id: "call_openhack".into(),
+                name: "openhack".into(),
+                input: json!({
+                    "target": "./app",
+                    "engagement": {
+                        "in_scope_host": "example.com"
+                    }
+                }),
+            },
             StreamEvent::MessageComplete {
                 stop_reason: StopReason::ToolUse,
                 output_tokens: Some(10),
@@ -769,7 +784,7 @@ async fn cyber_model_cannot_set_privileged_request_fields() {
             _ => None,
         })
         .collect();
-    assert_eq!(error_results.len(), 3, "got: {error_results:?}");
+    assert_eq!(error_results.len(), 4, "got: {error_results:?}");
     assert!(error_results.iter().all(|e| e.contains("unknown property")));
 }
 

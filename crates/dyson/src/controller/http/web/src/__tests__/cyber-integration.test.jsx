@@ -51,6 +51,7 @@ function makeStubClient(cyberResponses = {}) {
           { id: 'strix', ui: 'strix', label: 'Strix', max_concurrent: 1 },
           { id: 'mantis', ui: 'mantis', label: 'Mantis', max_concurrent: 1 },
           { id: 'sourcescan', ui: 'sourcescan', label: 'Source scan', max_concurrent: 3 },
+          { id: 'openhack', ui: 'openhack', label: 'OpenHack', max_concurrent: 1 },
           { id: 'surface', ui: 'surface', label: 'Surface map', max_concurrent: 2 },
           { id: 'apitest', ui: 'apitest', label: 'API test', max_concurrent: 1 },
           { id: 'imagescan', ui: 'imagescan', label: 'Image scan', max_concurrent: 3 },
@@ -192,6 +193,7 @@ describe('cyber views when cyber.enabled is true', () => {
       expect(screen.getByRole('link', { name: /Strix/ })).toBeTruthy();
       expect(screen.getByRole('link', { name: /Mantis/ })).toBeTruthy();
       expect(screen.getByRole('link', { name: /Source scan/ })).toBeTruthy();
+      expect(screen.getByRole('link', { name: /OpenHack/ })).toBeTruthy();
       expect(screen.getByRole('link', { name: /Surface map/ })).toBeTruthy();
       expect(screen.getByRole('link', { name: /API test/ })).toBeTruthy();
       expect(screen.getByRole('link', { name: /Image scan/ })).toBeTruthy();
@@ -200,6 +202,13 @@ describe('cyber views when cyber.enabled is true', () => {
       expect(screen.getByRole('link', { name: /Runs/ })).toBeTruthy();
       expect(screen.getByRole('link', { name: /Terminal/ })).toBeTruthy();
       expect(screen.getByRole('link', { name: /Companion/ })).toBeTruthy();
+    });
+
+    // Navigate to OpenHack via hash change and verify its form.
+    window.location.hash = '#/cyber/tools/openhack';
+    fireEvent(window, new HashChangeEvent('hashchange'));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Workspace directory')).toBeTruthy();
     });
 
     // Navigate to Board via hash change.

@@ -64,11 +64,12 @@ pub const CYBER_BUILTIN_TOOLS: &[&str] = &[
 /// `planner`, never `bash`/`coder`/`edit_file`); `pentester` is forbidden.
 pub const CYBER_SUBAGENT_TOOLS: &[&str] = &["security_engineer", "planner"];
 
-/// The 7 structured cyber testing harness tools.
+/// The 8 structured cyber testing harness tools.
 pub const CYBER_HARNESS_TOOLS: &[&str] = &[
     "strix_scan",
     "mantis_review",
     "source_scan",
+    "openhack",
     "surface_map",
     "api_test",
     "image_scan",
@@ -543,6 +544,7 @@ mod tests {
         remote.insert("skill_evil".to_owned());
 
         assert!(is_cyber_tool_allowed("strix_scan", &remote));
+        assert!(is_cyber_tool_allowed("openhack", &remote));
         assert!(is_cyber_tool_allowed("list_runs", &remote));
         assert!(is_cyber_tool_allowed("board_status", &remote));
         assert!(is_cyber_tool_allowed("read_file", &remote));

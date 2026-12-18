@@ -328,13 +328,23 @@ mod tests {
             ".",
             "file:///etc/passwd",
         ] {
-            for harness in ["strix", "imagescan", "sourcescan"] {
+            for harness in ["strix", "imagescan", "sourcescan", "openhack"] {
                 let refused = check(&all, &proposal(harness, target)).unwrap_err();
                 assert!(
                     refused.contains("local path"),
                     "{harness} {target}: {refused}"
                 );
             }
+        }
+        for target in [
+            "https://app.example.com/",
+            "http://127.0.0.1:8080/",
+            "http://169.254.169.254/",
+        ] {
+            assert!(
+                check(&all, &proposal("openhack", target)).is_err(),
+                "openhack proposal should refuse {target}"
+            );
         }
         for target in [
             "http://169.254.169.254/",

@@ -34,6 +34,7 @@ mod apitest;
 pub mod engagement;
 mod imagescan;
 mod mantis;
+mod openhack;
 mod report;
 pub(crate) mod requested;
 mod sourcescan;
@@ -142,6 +143,7 @@ pub fn all() -> Vec<Box<dyn Harness>> {
         Box::new(strix::Strix),
         Box::new(mantis::Mantis),
         Box::new(sourcescan::Sourcescan),
+        Box::new(openhack::OpenHack),
         Box::new(surface::Surface),
         Box::new(apitest::ApiTest),
         Box::new(imagescan::Imagescan),

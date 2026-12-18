@@ -15,6 +15,7 @@ describe('strix retest helpers', () => {
   it('retestTarget is what Strix can test of the source run', () => {
     expect(retestTarget({ harness: 'strix', target: 'https://app.acme.test/x' })).toBe('https://app.acme.test/x');
     expect(retestTarget({ harness: 'sourcescan', target: './repo' })).toBe('./repo');
+    expect(retestTarget({ harness: 'openhack', target: './app' })).toBe('./app');
     expect(retestTarget({ harness: 'mantis', target: 'acme/api@main', params: { repository: 'https://github.com/acme/api' } })).toBe('https://github.com/acme/api');
     for (const run of [
       { harness: 'mantis', target: 'acme/api@main' },

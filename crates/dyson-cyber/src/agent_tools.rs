@@ -28,7 +28,8 @@ what you could not test.
 - Start cheap. source_scan, image_scan and a passive surface_map use no model and need no \
 authorization: run them first and let what they find decide where the slow tools look.
 - When both source and a live app are in scope, review the source first with mantis_review \
-(give it source_scan's top findings as its instruction), then hand its run id to strix_scan as mantis_run.
+(give it source_scan's top findings as its instruction) or openhack (for source directories already \
+under /workspace; needs no live-target authorization), then hand findings to strix_scan.
 - For a domain, map it with a passive surface_map before choosing hosts. A probe, an api_test and a \
 web strix_scan each touch one host and need the operator's boundary for it.
 - api_test runs unauthenticated and tests read-only methods; only the operator can rerun it by \

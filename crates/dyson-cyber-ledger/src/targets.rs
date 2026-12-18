@@ -235,7 +235,7 @@ pub struct Seed {
 #[derive(Debug, Clone, Copy)]
 pub struct RunDescription<'a> {
     /// The harness ID (`strix`, `apitest`, `mantis`, `sourcescan`,
-    /// `surface`, `report`, `imagescan`).
+    /// `openhack`, `surface`, `report`, `imagescan`).
     pub harness: &'a str,
     pub target: &'a str,
     pub params: &'a Value,
@@ -494,6 +494,7 @@ mod tests {
         assert!(seeds("strix", "./repo", json!({})).is_empty());
         assert!(seeds("strix", "/workspace/src", json!({})).is_empty());
         assert!(seeds("sourcescan", "./checkout", json!({"target": "./checkout"})).is_empty());
+        assert!(seeds("openhack", "./app", json!({"target": "./app"})).is_empty());
         let mantis = seed_run(&RunDescription {
             harness: "mantis",
             target: "WordPress/WordPress@trunk",

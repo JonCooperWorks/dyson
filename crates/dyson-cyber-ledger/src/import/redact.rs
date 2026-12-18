@@ -30,6 +30,7 @@ const ALLOWLIST: &[(&str, &str, &[&str])] = &[
     ("glitch", "api_test", &["target", "mode"]),
     ("glitch", "mantis_review", &["repository", "branch", "mode"]),
     ("glitch", "source_scan", &["target", "branch", "mode"]),
+    ("glitch", "openhack", &["target", "mode"]),
     ("glitch", "surface_map", &["target", "mode"]),
     ("glitch", "image_scan", &["target", "mode"]),
     ("glitch", "write_report", &["runs", "title"]),
@@ -257,6 +258,18 @@ mod tests {
         );
         assert_eq!(args["target"].as_str().unwrap().len(), 256);
         assert!(args.get("instruction").is_none());
+        let (args, state, _) = arguments(
+            "glitch",
+            "openhack",
+            Some(&json!({"target": "./app", "mode": "standard", "instruction": "focus notes"})),
+        );
+        assert_eq!(state, "summarised");
+        assert_eq!(
+            args,
+            *json!({"target": "./app", "mode": "standard"})
+                .as_object()
+                .unwrap()
+        );
     }
 
     #[test]

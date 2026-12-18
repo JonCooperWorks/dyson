@@ -67,6 +67,8 @@ const LAUNCHER_ENV_PASS: &[&str] = &[
     "GIT_SSL_CAPATH",
     "GLITCH_CACHE_DIR",
     "GLITCH_SOURCESCAN_SERIAL",
+    "OPENHACK_TELEMETRY",
+    "OPENHACK_NO_UPDATE_CHECK",
     "DOCKER_HOST",
 ];
 
@@ -105,6 +107,8 @@ const TERMINAL_ENV_PASS: &[&str] = &[
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "CURL_CA_BUNDLE",
+    "OPENHACK_TELEMETRY",
+    "OPENHACK_NO_UPDATE_CHECK",
     "DOCKER_HOST",
 ];
 
@@ -336,6 +340,8 @@ pub fn configure_launcher_command(
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
         .env("PYTHONUNBUFFERED", "1")
+        .env("OPENHACK_TELEMETRY", "0")
+        .env("OPENHACK_NO_UPDATE_CHECK", "1")
         .env(ENV_LAUNCHER_ENV, launcher_env_path)
         .env(ENV_MCP_CONFIG, mcp_config_path);
 }
@@ -419,7 +425,9 @@ pub fn configure_terminal_command(cmd: &mut Command) {
     }
     cmd.env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
-        .env("SHELL", "/bin/bash");
+        .env("SHELL", "/bin/bash")
+        .env("OPENHACK_TELEMETRY", "0")
+        .env("OPENHACK_NO_UPDATE_CHECK", "1");
 }
 
 #[cfg(test)]
@@ -551,6 +559,14 @@ mod tests {
         assert!(envs.iter().any(|(k, _)| k == "DYSON_TEST_WORKDIR"));
         assert!(envs.iter().any(|(k, _)| k == ENV_LAUNCHER_ENV));
         assert!(envs.iter().any(|(k, _)| k == ENV_MCP_CONFIG));
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "OPENHACK_TELEMETRY" && v == "0")
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "OPENHACK_NO_UPDATE_CHECK" && v == "1")
+        );
         for forbidden in [
             "SWARM_BEARER_TOKEN",
             "SWARM_PROXY_TOKEN",

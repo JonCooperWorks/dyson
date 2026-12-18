@@ -1,4 +1,4 @@
-//! CyberSkill — exposes Glitch's 7 testing harnesses, 3 read-only run tools,
+//! CyberSkill — exposes Glitch's 8 testing harnesses, 3 read-only run tools,
 //! and 17 parent-agent Board tools to Dyson's agent loop.
 //!
 //! Security invariants enforced here:
@@ -370,7 +370,7 @@ impl Tool for CyberBoardTool {
     }
 }
 
-/// Skill bundling all Dyson Cyber tools (7 harnesses, 3 run tools, 17 Board
+/// Skill bundling all Dyson Cyber tools (8 harnesses, 3 run tools, 17 Board
 /// tools) and the cyber operational system-prompt rules.
 pub struct CyberSkill {
     tools: Vec<Arc<dyn Tool>>,

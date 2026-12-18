@@ -3,6 +3,7 @@ import { strixOffer, strixVerb } from './strix/offer.js';
 import { mantisOffer, mantisVerb } from './mantis/offer.js';
 import { reportVerb, reportableRuns, defaultSelection } from './report/offer.js';
 import { sourcescanOffer, sourcescanVerb, mantisFocus, mantisHandoff } from './sourcescan/offer.js';
+import { openhackOffer, openhackVerb } from './openhack/offer.js';
 import { apitestOffer, apitestVerb, boundaryRun as apitestBoundaryRun } from './apitest/offer.js';
 import { imagescanOffer, imagescanVerb } from './imagescan/offer.js';
 import { surfaceOffer, surfaceVerb } from './surface/offer.js';
@@ -228,5 +229,25 @@ describe('tool offers & handoffs', () => {
     expect(map.services[0].tech).toEqual([]);
     expect(map.endpoints).toEqual([]);
     expect(readMap(null).mode).toBe('passive');
+  });
+
+  it('offers OpenHack only for local workspace paths and formats its verb', () => {
+    const oh = target => `#/cyber/tools/openhack?target=${encodeURIComponent(target)}`;
+    for (const [typed, want] of [
+      ['./webapp', oh('./webapp')],
+      ['/workspace/services/api', oh('/workspace/services/api')],
+      ['../repo', oh('../repo')],
+      ['https://app.acme.test/login', null],
+      ['http://127.0.0.1:8080/', null],
+      ['acme/webapp', null],
+      ['app.acme.test', null],
+      ['two words', null],
+      ['', null],
+    ]) {
+      expect(openhackOffer(typed)?.href ?? null).toBe(want);
+    }
+    expect(openhackOffer('./webapp').title).toBe('Scan with OpenHack');
+    expect(openhackVerb({ target: './webapp' })).toBe('Scanning ./webapp');
+    expect(openhackVerb(null)).toBe('Preparing a source scan');
   });
 });
