@@ -64,6 +64,12 @@ const KILL_AFTER: Duration = Duration::from_secs(15);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The container labels that name a run: Glitch's scanners, Strix's sandbox.
 const RUN_LABELS: [&str; 2] = ["glitch.run", "strix-run-id"];
+/// OpenHack pentest container labels (the runner spawns proxy/agent containers
+/// directly via the Docker socket with `ph4.job`).
+const OPENHACK_CONTAINER_LABELS: [&str; 2] = ["ph4.job", "openhack.pentest"];
+/// Docker network labels / names created for OpenHack pentests.
+const OPENHACK_NETWORK_LABELS: [&str; 2] = ["ph4.job", "glitch.run"];
+const OPENHACK_RUNNER_NETWORK: &str = "openhack-runner";
 /// Active runs per VM, across all harnesses.
 pub const MAX_ACTIVE_RUNS: usize = 6;
 
@@ -276,20 +282,44 @@ impl Runs {
                 runs.lock_interrupted().push(run);
             }
         }
-        // No run is active yet: every labelled container is left over.
+        // No run is active yet: every labelled container and OpenHack pentest
+        // network is left over.
         let host = runs.host.clone();
-        std::thread::spawn(move || sweep_containers(&host.docker, &RUN_LABELS.map(String::from)));
+        std::thread::spawn(move || {
+            let mut labels: Vec<String> = RUN_LABELS.into_iter().map(String::from).collect();
+            labels.extend(OPENHACK_CONTAINER_LABELS.into_iter().map(String::from));
+            sweep_containers(&host.docker, &labels);
+            let net_labels: Vec<String> = OPENHACK_NETWORK_LABELS
+                .into_iter()
+                .map(String::from)
+                .collect();
+            sweep_networks(&host.docker, &net_labels, Some(OPENHACK_RUNNER_NETWORK));
+        });
         Ok(runs)
     }
 
-    /// Remove run `id`'s containers. Blocking (bounded by docker's time
-    /// limit): call it with no lock held.
-    fn sweep(&self, id: &str) {
+    /// Remove run `id`'s containers (and, when an `openhack` run ended with no
+    /// other `openhack` run active, any OpenHack pentest containers and
+    /// networks left behind by a SIGKILLed launcher). Blocking (bounded by
+    /// docker's time limit): call it with no lock held.
+    fn sweep(&self, id: &str, harness: Option<&str>) {
         if valid_id(id) {
-            sweep_containers(
-                &self.host.docker,
-                &RUN_LABELS.map(|label| format!("{label}={id}")),
-            );
+            let mut labels: Vec<String> = RUN_LABELS
+                .into_iter()
+                .map(|label| format!("{label}={id}"))
+                .collect();
+            let sweep_openhack = harness == Some("openhack") && self.active_for("openhack") == 0;
+            if sweep_openhack {
+                labels.extend(OPENHACK_CONTAINER_LABELS.into_iter().map(String::from));
+            }
+            sweep_containers(&self.host.docker, &labels);
+            if sweep_openhack {
+                sweep_networks(
+                    &self.host.docker,
+                    &[format!("glitch.run={id}"), "ph4.job".to_owned()],
+                    Some(OPENHACK_RUNNER_NETWORK),
+                );
+            }
         }
     }
 
@@ -724,7 +754,7 @@ impl Runs {
         active.remove(id);
         drop(active);
         // The launcher is gone; containers it started may not be.
-        self.sweep(id);
+        self.sweep(id, Some(harness));
         if let (Some(run), Some(ledger)) = (ended, self.ledger.get())
             && run.investigation.is_some()
         {
@@ -761,12 +791,13 @@ impl Runs {
                 // Only while this same run is still active: once it has
                 // finished, its pgid may belong to another process.
                 let active = runs.lock_active();
-                if active.get(&id).is_some_and(|a| a.pgid == pgid) {
+                if let Some(entry) = active.get(&id).filter(|a| a.pgid == pgid) {
+                    let harness = entry.harness;
                     // SAFETY: as above; the group outlived its SIGTERM.
                     unsafe { libc::kill(-pgid, libc::SIGKILL) };
                     drop(active);
                     // A SIGKILLed launcher stops none of its containers.
-                    runs.sweep(&id);
+                    runs.sweep(&id, Some(harness));
                 }
             });
         }
@@ -891,6 +922,38 @@ fn sweep_containers(docker: &Path, labels: &[String]) {
             "removing a finished run's containers"
         );
         bounded(Command::new(docker).args(["rm", "-f"]).args(&ids));
+    }
+}
+
+/// Remove (`docker network rm`) every Docker network matching any of `labels`
+/// plus an optional fixed network name. Best effort and bounded.
+fn sweep_networks(docker: &Path, labels: &[String], named: Option<&str>) {
+    let mut ids = Vec::new();
+    for label in labels {
+        let Some(out) = bounded(
+            Command::new(docker)
+                .args(["network", "ls", "-q", "--no-trunc", "--filter"])
+                .arg(format!("label={label}")),
+        ) else {
+            return;
+        };
+        ids.extend(
+            String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::trim)
+                .filter(|id| {
+                    (12..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(str::to_owned),
+        );
+    }
+    ids.sort();
+    ids.dedup();
+    if let Some(name) = named {
+        ids.push(name.to_owned());
+    }
+    for net in ids {
+        bounded(Command::new(docker).args(["network", "rm", &net]));
     }
 }
 

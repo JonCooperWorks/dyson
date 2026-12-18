@@ -504,13 +504,22 @@ fn containers_of_ended_runs_and_leftovers_at_startup_are_removed() {
     let temp = tempfile::tempdir().unwrap();
     let (host, log) = fake_host(temp.path());
     let root = temp.path().join("runs");
-    let runs = Arc::new(Runs::open(root, fakes(), host).unwrap());
+    let runs = Arc::new(Runs::open(root, fakes(), host.clone()).unwrap());
     let ps = |label: &str| format!("ps -aq --no-trunc --filter label={label}");
     let removed = "rm -f 0123456789ab0123456789ab".to_owned();
-    // At startup no run is active: anything labelled is left over.
+    // At startup no run is active: anything labelled (including OpenHack
+    // pentest containers and networks) is left over.
     wait_log(
         &log,
-        &[ps("glitch.run"), ps("strix-run-id"), removed.clone()],
+        &[
+            ps("glitch.run"),
+            ps("strix-run-id"),
+            ps("ph4.job"),
+            ps("openhack.pentest"),
+            removed.clone(),
+            "network ls -q --no-trunc --filter label=ph4.job".to_owned(),
+            "network rm openhack-runner".to_owned(),
+        ],
     );
     fs::remove_file(&log).unwrap();
     let done = runs
@@ -531,6 +540,29 @@ fn containers_of_ended_runs_and_leftovers_at_startup_are_removed() {
     runs.cancel(&cancelled.id).unwrap();
     wait_done(&runs);
     wait_log(&log, &[ps(&format!("glitch.run={}", cancelled.id))]);
+
+    // When an `openhack` run ends, its `ph4.job` containers and pentest
+    // networks are swept too.
+    fs::remove_file(&log).unwrap();
+    let mut with_openhack = fakes();
+    with_openhack.push(Box::new(Fake("openhack", 1)));
+    let oh_runs = Arc::new(Runs::open(temp.path().join("oh-runs"), with_openhack, host).unwrap());
+    wait_log(&log, &["network rm openhack-runner".to_owned()]);
+    fs::remove_file(&log).unwrap();
+    let oh = oh_runs
+        .start(&json!({"harness": "openhack", "script": "exit 0"}), None)
+        .unwrap();
+    wait_done(&oh_runs);
+    wait_log(
+        &log,
+        &[
+            ps(&format!("glitch.run={}", oh.id)),
+            ps("ph4.job"),
+            ps("openhack.pentest"),
+            "network ls -q --no-trunc --filter label=ph4.job".to_owned(),
+            "network rm openhack-runner".to_owned(),
+        ],
+    );
 }
 
 #[test]

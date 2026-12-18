@@ -156,7 +156,7 @@ fn placeholder(host: &str) -> Result<Value, String> {
             "authorization": "validation only", "rules_of_engagement": "validation only",
             "exclusions": "validation only", "stop_conditions": "validation only",
             "in_scope_host": host, "max_requests_per_second": 1.0,
-            "max_duration_minutes": 1, "automated_testing_allowed": true,
+            "max_duration_minutes": 10, "automated_testing_allowed": true,
         }}),
         host,
     )
@@ -307,6 +307,23 @@ mod tests {
             checked.target_host.as_deref(),
             Some("xn--bcher-kva.example")
         );
+        let oh_pentest = check(
+            &all,
+            &Proposal {
+                harness: "openhack",
+                target: "https://Shop.Example.com/login",
+                mode: Some("pentest"),
+                instruction: "",
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            oh_pentest,
+            Checked {
+                needs_engagement: true,
+                target_host: Some("shop.example.com".into())
+            }
+        );
         let image = check(&all, &proposal("imagescan", "nginx:1.25")).unwrap();
         assert_eq!(
             image,
@@ -344,6 +361,25 @@ mod tests {
             assert!(
                 check(&all, &proposal("openhack", target)).is_err(),
                 "openhack proposal should refuse {target}"
+            );
+        }
+        for target in [
+            "http://127.0.0.1:8080/",
+            "http://169.254.169.254/",
+            "http://10.0.0.1/",
+        ] {
+            assert!(
+                check(
+                    &all,
+                    &Proposal {
+                        harness: "openhack",
+                        target,
+                        mode: Some("pentest"),
+                        instruction: "",
+                    }
+                )
+                .is_err(),
+                "openhack pentest proposal should refuse {target}"
             );
         }
         for target in [

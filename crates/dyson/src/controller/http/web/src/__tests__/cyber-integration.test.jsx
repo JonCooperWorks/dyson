@@ -204,11 +204,18 @@ describe('cyber views when cyber.enabled is true', () => {
       expect(screen.getByRole('link', { name: /Companion/ })).toBeTruthy();
     });
 
-    // Navigate to OpenHack via hash change and verify its form.
+    // Navigate to OpenHack via hash change and verify source scan and pentest modes (cyber model only, no model picker).
     window.location.hash = '#/cyber/tools/openhack';
     fireEvent(window, new HashChangeEvent('hashchange'));
     await waitFor(() => {
       expect(screen.getByLabelText('Workspace directory')).toBeTruthy();
+      expect(screen.queryByLabelText(/Model/)).toBeNull();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Pentest' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Target URL')).toBeTruthy();
+      expect(screen.getByText('Engagement boundary')).toBeTruthy();
+      expect(screen.queryByLabelText(/Model/)).toBeNull();
     });
 
     // Navigate to Board via hash change.

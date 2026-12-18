@@ -231,14 +231,16 @@ describe('tool offers & handoffs', () => {
     expect(readMap(null).mode).toBe('passive');
   });
 
-  it('offers OpenHack only for local workspace paths and formats its verb', () => {
+  it('offers OpenHack for local workspace paths and http(s) URLs and formats its verb', () => {
     const oh = target => `#/cyber/tools/openhack?target=${encodeURIComponent(target)}`;
+    const pentest = target => `#/cyber/tools/openhack?mode=pentest&target=${encodeURIComponent(target)}`;
     for (const [typed, want] of [
       ['./webapp', oh('./webapp')],
       ['/workspace/services/api', oh('/workspace/services/api')],
       ['../repo', oh('../repo')],
-      ['https://app.acme.test/login', null],
-      ['http://127.0.0.1:8080/', null],
+      ['https://app.acme.test/login', pentest('https://app.acme.test/login')],
+      ['http://127.0.0.1:8080/', pentest('http://127.0.0.1:8080/')],
+      ['ftp://app.acme.test/', null],
       ['acme/webapp', null],
       ['app.acme.test', null],
       ['two words', null],
@@ -247,7 +249,10 @@ describe('tool offers & handoffs', () => {
       expect(openhackOffer(typed)?.href ?? null).toBe(want);
     }
     expect(openhackOffer('./webapp').title).toBe('Scan with OpenHack');
+    expect(openhackOffer('https://app.acme.test/login').title).toBe('Pentest with OpenHack');
     expect(openhackVerb({ target: './webapp' })).toBe('Scanning ./webapp');
+    expect(openhackVerb({ target: 'https://app.acme.test/login', mode: 'pentest' })).toBe('Pentesting https://app.acme.test/login');
+    expect(openhackVerb({ mode: 'pentest' })).toBe('Preparing a pentest');
     expect(openhackVerb(null)).toBe('Preparing a source scan');
   });
 });

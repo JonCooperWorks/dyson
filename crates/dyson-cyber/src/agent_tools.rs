@@ -28,10 +28,11 @@ what you could not test.
 - Start cheap. source_scan, image_scan and a passive surface_map use no model and need no \
 authorization: run them first and let what they find decide where the slow tools look.
 - When both source and a live app are in scope, review the source first with mantis_review \
-(give it source_scan's top findings as its instruction) or openhack (for source directories already \
-under /workspace; needs no live-target authorization), then hand findings to strix_scan.
-- For a domain, map it with a passive surface_map before choosing hosts. A probe, an api_test and a \
-web strix_scan each touch one host and need the operator's boundary for it.
+(give it source_scan's top findings as its instruction) or openhack (quick/standard on directories \
+under /workspace; needs no live-target authorization), then test the live app with strix_scan or \
+openhack (mode pentest).
+- For a domain, map it with a passive surface_map before choosing hosts. A probe, an api_test, a \
+web strix_scan, and an openhack pentest each touch one host and need the operator's boundary for it.
 - api_test runs unauthenticated and tests read-only methods; only the operator can rerun it by \
 hand with credentials (an auth file) or with writes. Say so when operations needed a signed-in caller.
 - Live targets are public hosts only: localhost, private, link-local and internal names are refused.
@@ -168,14 +169,17 @@ pub fn validate_approval_boundary(
         .find(|h| h.id() == harness_id)
         .ok_or_else(|| format!("Unknown harness '{harness_id}'"))?;
     let normalized = engagement::boundary_for_host(&json!({ "engagement": content }), host)?;
-    // Also exercise the harness's own `launch` validator (for `surface` probe,
-    // pass mode = "probe" so `launch` runs its probe engagement path).
+    // Also exercise the harness's own `launch` validator (for `surface` probe
+    // and `openhack` pentest, pass their live mode so `launch` runs its
+    // engagement path).
     let mut probe = json!({
         "target": target,
         "engagement": normalized,
     });
     if harness_id == "surface" {
         probe["mode"] = json!("probe");
+    } else if harness_id == "openhack" {
+        probe["mode"] = json!("pentest");
     }
     let launch = harness.launch(&probe)?;
     let launched_host = launch
@@ -446,6 +450,29 @@ mod tests {
                 "https://shop.example.com/login",
                 "shop.example.com",
                 &wrong_host
+            )
+            .is_err()
+        );
+
+        let normalized_oh = validate_approval_boundary(
+            &harnesses,
+            "openhack",
+            "https://shop.example.com/login",
+            "shop.example.com",
+            &valid,
+        )
+        .unwrap();
+        assert_eq!(normalized_oh["in_scope_host"], "shop.example.com");
+
+        let mut short_oh = valid.clone();
+        short_oh["max_duration_minutes"] = json!(5);
+        assert!(
+            validate_approval_boundary(
+                &harnesses,
+                "openhack",
+                "https://shop.example.com/login",
+                "shop.example.com",
+                &short_oh
             )
             .is_err()
         );
