@@ -36,28 +36,24 @@ ARG PLAYWRIGHT_VERSION=1.61.0
 # regression has passed against the candidate version.
 ARG CODEX_CLI_VERSION=0.146.0
 ARG CLAUDE_CODE_VERSION=2.1.177
-ARG NODESOURCE_KEY_URL=https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key
-ARG NODESOURCE_KEY_SHA256=b42e0321dabdc24e892115da705cf061167eac12a317f23d329862d0aa0a271d
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        gnupg \
         tini \
         git \
         curl \
         wget \
         openssh-client \
         build-essential \
-        buildah \
-        skopeo \
-        uidmap \
         pkg-config \
         make \
         patch \
         python3 \
         python3-pip \
         python3-venv \
+        nodejs \
+        npm \
         rustc \
         cargo \
         jq \
@@ -103,22 +99,6 @@ RUN apt-get update \
         redis-tools \
         postgresql-client \
         mariadb-client \
-    && mkdir -p /etc/containers \
-    && printf '[storage]\ndriver = "vfs"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' > /etc/containers/storage.conf \
-    && printf 'unqualified-search-registries = ["docker.io"]\n' > /etc/containers/registries.conf \
-    && printf '{\n  "default": [\n    {\n      "type": "insecureAcceptAnything"\n    }\n  ]\n}\n' > /etc/containers/policy.json \
-    && buildah --version && skopeo --version \
-    && (grep -q '^root:' /etc/subuid 2>/dev/null || echo 'root:100000:65536' >> /etc/subuid) \
-    && (grep -q '^root:' /etc/subgid 2>/dev/null || echo 'root:100000:65536' >> /etc/subgid) \
-    && curl -fsSL -o /usr/share/keyrings/nodesource.asc "${NODESOURCE_KEY_URL}" \
-    && echo "${NODESOURCE_KEY_SHA256}  /usr/share/keyrings/nodesource.asc" | sha256sum -c - \
-    && chmod 0644 /usr/share/keyrings/nodesource.asc \
-    && printf 'Types: deb\nURIs: https://deb.nodesource.com/node_22.x\nSuites: nodistro\nComponents: main\nArchitectures: %s\nSigned-By: /usr/share/keyrings/nodesource.asc\n' \
-        "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/nodesource.sources \
-    && printf 'Package: nodejs\nPin: origin deb.nodesource.com\nPin-Priority: 600\n' > /etc/apt/preferences.d/nodejs \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends nodejs \
-    && npm cache clean --force \
     && rm -rf \
         /var/lib/apt/lists/* \
         /usr/share/doc \
@@ -134,23 +114,8 @@ RUN apt-get update \
 RUN npm install -g \
         "@openai/codex@${CODEX_CLI_VERSION}" \
         "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
-    && rm -rf "$(npm root -g)/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-linux-x64-musl" \
+    && rm -rf /usr/local/lib/node_modules/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-linux-x64-musl \
     && npm cache clean --force
-
-# Cloudflare Wrangler v4: pinned via deploy/agent-versions.env and verified
-# with npm-install-verified.sh. Real binary lives at /usr/local/lib/dyson/wrangler-real
-# behind the /usr/local/bin/wrangler wrapper copied below.
-ARG WRANGLER_VERSION
-ARG WRANGLER_INTEGRITY
-RUN --mount=type=bind,source=npm-install-verified.sh,target=/run/npm-install-verified \
-    test -n "${WRANGLER_VERSION}" \
-        || { echo "Wrangler version is a required build arg (deploy/agent-versions.env)" >&2; exit 1; } \
-    && sh /run/npm-install-verified \
-        "wrangler@${WRANGLER_VERSION}" "${WRANGLER_INTEGRITY}" \
-    && npm cache clean --force \
-    && install -d /usr/local/lib/dyson \
-    && ln -s "$(readlink -f "$(command -v wrangler)")" /usr/local/lib/dyson/wrangler-real \
-    && rm -f /usr/local/bin/wrangler /usr/bin/wrangler
 
 # Pinned, checksum-verified web discovery stack. These release binaries keep
 # the runtime image free of a Go toolchain and make image rebuilds independent
@@ -228,11 +193,10 @@ RUN set -eux; \
     for tool in \
         codex mount curl ncat nmap nikto sqlmap gobuster dirb wfuzz whatweb wapiti \
         dnsrecon smbclient ldapsearch snmpwalk redis-cli psql mariadb \
-        nuclei httpx katana ffuf testssl playwright buildah skopeo; \
+        nuclei httpx katana ffuf testssl playwright; \
     do \
         command -v "${tool}" >/dev/null; \
     done; \
-    test -x /usr/local/lib/dyson/wrangler-real; \
     test -d /opt/nuclei-templates/http; \
     test -d /usr/share/dirb/wordlists; \
     "${PENTEST_PYTHON}" -c \
@@ -262,12 +226,6 @@ RUN if [ -s /usr/local/share/ca-certificates/dyson-egress.crt ]; then \
 
 COPY --chmod=0755 dyson-bin /usr/local/bin/dyson
 COPY --chmod=0755 swarm-entrypoint.sh /usr/local/bin/dyson-swarm-entrypoint
-# Cloudflare tooling + S3 helper + cloudflare skill (staged by build-dyson-image.sh).
-COPY --chmod=0755 dyson_cloudflare.py /usr/local/bin/dyson-cf
-COPY --chmod=0755 dyson-cf-container.sh /usr/local/bin/dyson-cf-container
-COPY --chmod=0755 wrangler-wrapper.sh /usr/local/bin/wrangler
-COPY --chmod=0755 dyson-s3.py /usr/local/bin/dyson-s3
-COPY --chmod=0644 cloudflare.md /usr/local/share/dyson/cloudflare.md
 # First process of the container, built from dyson-swarm (crates/warm-hold)
 # and staged in the build context by the image build script. It execs the
 # entrypoint at once unless the sandbox is a held warm one
@@ -277,10 +235,8 @@ COPY --chmod=0755 dyson-warm-hold /usr/local/bin/dyson-warm-hold
 
 # Workspace lives at /var/lib/dyson; the swarm subcommand creates it on
 # first boot. Pre-create with the right perms so the agent can write
-# IDENTITY.md without elevating. Also ensure /usr/local/share/dyson is 0755
-# (COPY --chmod=0644 creates missing parent dirs with that mode).
-RUN mkdir -p /var/lib/dyson /usr/local/share/dyson \
-    && chmod 0755 /var/lib/dyson /usr/local/share/dyson
+# IDENTITY.md without elevating.
+RUN mkdir -p /var/lib/dyson && chmod 0755 /var/lib/dyson
 
 # jemalloc decay tuning recommended by the dyson README for memory-budgeted
 # deployments — sandboxes are small so we want freed pages returned fast.
