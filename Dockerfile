@@ -104,9 +104,10 @@ RUN apt-get update \
         postgresql-client \
         mariadb-client \
     && mkdir -p /etc/containers \
-    && printf '[storage]\ndriver = "vfs"\n' > /etc/containers/storage.conf \
+    && printf '[storage]\ndriver = "vfs"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' > /etc/containers/storage.conf \
     && printf 'unqualified-search-registries = ["docker.io"]\n' > /etc/containers/registries.conf \
     && printf '{\n  "default": [\n    {\n      "type": "insecureAcceptAnything"\n    }\n  ]\n}\n' > /etc/containers/policy.json \
+    && buildah --version && skopeo --version \
     && (grep -q '^root:' /etc/subuid 2>/dev/null || echo 'root:100000:65536' >> /etc/subuid) \
     && (grep -q '^root:' /etc/subgid 2>/dev/null || echo 'root:100000:65536' >> /etc/subgid) \
     && curl -fsSL -o /usr/share/keyrings/nodesource.asc "${NODESOURCE_KEY_URL}" \
