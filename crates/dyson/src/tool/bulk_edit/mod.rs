@@ -23,6 +23,21 @@ use dyson_core::error::{DysonError, Result};
 
 pub struct BulkEditTool;
 
+/// Verify that `path` is a regular (non-symlink) file whose canonical path
+/// remains inside `working_dir_canon`. Used before reading and again
+/// immediately before writing when sandbox confinement is active.
+pub(super) fn verify_confined_file(
+    path: &std::path::Path,
+    working_dir_canon: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    canon.starts_with(working_dir_canon).then_some(canon)
+}
+
 #[async_trait]
 impl Tool for BulkEditTool {
     fn name(&self) -> &str {
@@ -95,6 +110,7 @@ impl Tool for BulkEditTool {
         };
 
         let working_dir = ctx.working_dir.clone();
+        let confined = ctx.sandbox_bypass.is_none();
 
         match operation {
             "rename_symbol" => {
@@ -124,7 +140,14 @@ impl Tool for BulkEditTool {
                 let dry_run = input["dry_run"].as_bool().unwrap_or(false);
 
                 tokio::task::spawn_blocking(move || {
-                    rename::rename_symbol(&resolved, &working_dir, &old_name, &new_name, dry_run)
+                    rename::rename_symbol(
+                        &resolved,
+                        &working_dir,
+                        &old_name,
+                        &new_name,
+                        dry_run,
+                        confined,
+                    )
                 })
                 .await
                 .map_err(|e| DysonError::tool("bulk_edit", format!("task failed: {e}")))?
@@ -157,13 +180,14 @@ impl Tool for BulkEditTool {
                         &replacement,
                         use_regex,
                         dry_run,
+                        confined,
                     )
                 })
                 .await
                 .map_err(|e| DysonError::tool("bulk_edit", format!("task failed: {e}")))?
             }
             "list_definitions" => tokio::task::spawn_blocking(move || {
-                definitions::list_definitions(&resolved, &working_dir)
+                definitions::list_definitions(&resolved, &working_dir, confined)
             })
             .await
             .map_err(|e| DysonError::tool("bulk_edit", format!("task failed: {e}")))?,

@@ -461,17 +461,17 @@ fn warn_ignored_sandbox_config(config: &crate::config::SandboxConfig) {
 fn apply_cedar_if_configured(
     sandbox: std::sync::Arc<dyn Sandbox>,
     cedar: Option<&crate::config::CedarConfig>,
-) -> std::sync::Arc<dyn Sandbox> {
+) -> dyson_core::error::Result<std::sync::Arc<dyn Sandbox>> {
     match cedar {
         Some(cedar) => with_cedar(sandbox, cedar),
-        None => sandbox,
+        None => Ok(sandbox),
     }
 }
 
 fn create_dangerous_no_sandbox(
     config: &crate::config::SandboxConfig,
     sandbox_bypass: Option<SandboxBypassGuard>,
-) -> std::sync::Arc<dyn Sandbox> {
+) -> dyson_core::error::Result<std::sync::Arc<dyn Sandbox>> {
     tracing::warn!("all sandboxes disabled via --dangerous-no-sandbox");
     // Unwrap: we just matched DangerousDisabled, which only
     // fires when sandbox_bypass.is_some().
@@ -484,58 +484,52 @@ fn create_dangerous_no_sandbox(
     apply_cedar_if_configured(sandbox, config.cedar.as_ref())
 }
 
-fn exit_for_missing_backend(binary: &str) -> ! {
-    match binary {
+fn missing_backend_error(binary: &str) -> dyson_core::error::DysonError {
+    let message = match binary {
         "bwrap" => {
-            tracing::error!(
-                "Linux sandbox requires bubblewrap (bwrap). \
-                 Install it with: apt install bubblewrap (or: dnf install bubblewrap). \
-                 Refusing to start without OS sandbox — use --dangerous-no-sandbox to override."
-            );
+            "Linux sandbox requires bubblewrap (bwrap). \
+             Install it with: apt install bubblewrap (or: dnf install bubblewrap). \
+             Refusing to start without OS sandbox — use --dangerous-no-sandbox to override."
+                .to_string()
         }
         "container" => {
-            tracing::error!(
-                "macOS sandbox requires the 'container' CLI (Apple Containers). \
-                 Install it with: brew install container (or from github.com/apple/container). \
-                 Refusing to start without OS sandbox — use --dangerous-no-sandbox to override."
-            );
+            "macOS sandbox requires the 'container' CLI (Apple Containers). \
+             Install it with: brew install container (or from github.com/apple/container). \
+             Refusing to start without OS sandbox — use --dangerous-no-sandbox to override."
+                .to_string()
         }
         binary => {
-            tracing::error!(
-                binary,
-                "OS sandbox backend is missing; refusing to start without --dangerous-no-sandbox"
-            );
+            format!(
+                "OS sandbox backend '{binary}' is missing; refusing to start without --dangerous-no-sandbox"
+            )
         }
-    }
-    std::process::exit(1);
+    };
+    tracing::error!("{message}");
+    dyson_core::error::DysonError::Config(message)
 }
 
-/// Build the sandbox from config, returning an `Arc` for shared ownership.
-///
-/// If `dangerous_no_sandbox` is true (from CLI flag), returns
-/// `DangerousNoSandbox` regardless of config.  Otherwise returns a
-/// `PolicySandbox` that enforces per-tool capability policies.
-///
-/// The `Arc` wrapper enables subagents to share the parent's sandbox without
-/// cloning the entire sandbox tree.
-pub fn create_sandbox(
+fn create_sandbox_with_status(
     config: &crate::config::SandboxConfig,
     sandbox_bypass: Option<SandboxBypassGuard>,
-) -> std::sync::Arc<dyn Sandbox> {
+    status: SandboxBackendStatus,
+) -> dyson_core::error::Result<std::sync::Arc<dyn Sandbox>> {
     warn_ignored_sandbox_config(config);
 
-    match current_sandbox_backend_status(sandbox_bypass.as_ref()) {
+    match status {
         SandboxBackendStatus::DangerousDisabled => {
             return create_dangerous_no_sandbox(config, sandbox_bypass);
         }
         SandboxBackendStatus::Ready => {}
-        SandboxBackendStatus::MissingBackend(binary) => exit_for_missing_backend(binary),
+        SandboxBackendStatus::MissingBackend(binary) => {
+            return Err(missing_backend_error(binary));
+        }
         SandboxBackendStatus::UnsupportedPlatform => {
-            tracing::error!(
-                os = std::env::consts::OS,
-                "OS sandbox is unsupported on this platform; refusing to start without --dangerous-no-sandbox"
+            let message = format!(
+                "OS sandbox is unsupported on platform '{}'; refusing to start without --dangerous-no-sandbox",
+                std::env::consts::OS
             );
-            std::process::exit(1);
+            tracing::error!("{message}");
+            return Err(dyson_core::error::DysonError::Config(message));
         }
     }
 
@@ -552,26 +546,71 @@ pub fn create_sandbox(
     apply_cedar_if_configured(sandbox, config.cedar.as_ref())
 }
 
+/// Build the sandbox from config, returning an `Arc` for shared ownership.
+///
+/// If `sandbox_bypass` is `Some` (from `--dangerous-no-sandbox` or Kata VM
+/// posture), returns `DangerousNoSandbox` (optionally wrapped in Cedar).
+/// Otherwise verifies the OS sandbox backend (`bwrap` / `container`) is
+/// installed and returns a `PolicySandbox` (optionally wrapped in Cedar).
+///
+/// Returns `Err(DysonError::Config(_))` instead of terminating the process
+/// when the OS backend is missing or Cedar enforce policies fail to load,
+/// so per-chat agent builds surface an error rather than killing the daemon.
+pub fn create_sandbox(
+    config: &crate::config::SandboxConfig,
+    sandbox_bypass: Option<SandboxBypassGuard>,
+) -> dyson_core::error::Result<std::sync::Arc<dyn Sandbox>> {
+    let status = current_sandbox_backend_status(sandbox_bypass.as_ref());
+    create_sandbox_with_status(config, sandbox_bypass, status)
+}
+
+/// Build a policy-only sandbox for public agents (no OS backend required).
+///
+/// Public agents expose only `workspace`, `memory_search`, `web_fetch`, and
+/// `web_search` — never shell or host-filesystem tools — so `PolicySandbox`
+/// (with process execution explicitly denied) plus optional Cedar enforces
+/// every boundary without requiring `bwrap`/`container` on `PATH` (such as
+/// inside managed Swarm containers) and without ever enabling `sandbox_bypass`.
+pub fn create_public_sandbox(
+    config: &crate::config::SandboxConfig,
+) -> dyson_core::error::Result<std::sync::Arc<dyn Sandbox>> {
+    warn_ignored_sandbox_config(config);
+
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/tmp"));
+
+    tracing::info!(
+        tool_policies = config.tool_policies.len(),
+        "policy-only public sandbox enabled"
+    );
+
+    let sandbox: std::sync::Arc<dyn Sandbox> = std::sync::Arc::new(
+        policy_sandbox::PolicySandbox::new_policy_only(&config.tool_policies, &working_dir),
+    );
+    apply_cedar_if_configured(sandbox, config.cedar.as_ref())
+}
+
 #[cfg(feature = "cedar")]
 fn with_cedar(
     inner: std::sync::Arc<dyn Sandbox>,
     config: &crate::config::CedarConfig,
-) -> std::sync::Arc<dyn Sandbox> {
+) -> dyson_core::error::Result<std::sync::Arc<dyn Sandbox>> {
     use crate::config::CedarMode;
     match cedar_sandbox::CedarSandbox::new(inner.clone(), config) {
         Ok(sandbox) => {
             tracing::info!(mode = ?config.mode, policy_file = ?config.policy_file, "cedar sandbox enabled");
-            std::sync::Arc::new(sandbox)
+            Ok(std::sync::Arc::new(sandbox))
         }
         // Audit never blocks a call, so a broken policy file must not block
-        // the agent either.  Enforce refuses to start, like a missing bwrap.
+        // the agent either.  Enforce refuses to start, returning an error so
+        // startup exits cleanly while per-chat builds do not kill the process.
         Err(error) if config.mode == CedarMode::Audit => {
             tracing::error!(%error, "cedar sandbox disabled: policies failed to load");
-            inner
+            Ok(inner)
         }
         Err(error) => {
-            tracing::error!(%error, "cedar sandbox in enforce mode failed to load; refusing to start");
-            std::process::exit(1);
+            let message = format!("cedar sandbox in enforce mode failed to load: {error}");
+            tracing::error!("{message}");
+            Err(dyson_core::error::DysonError::Config(message))
         }
     }
 }
@@ -580,9 +619,9 @@ fn with_cedar(
 fn with_cedar(
     inner: std::sync::Arc<dyn Sandbox>,
     _config: &crate::config::CedarConfig,
-) -> std::sync::Arc<dyn Sandbox> {
+) -> dyson_core::error::Result<std::sync::Arc<dyn Sandbox>> {
     tracing::warn!("ignoring sandbox.cedar config — this build lacks the `cedar` feature");
-    inner
+    Ok(inner)
 }
 
 #[cfg(test)]
@@ -615,7 +654,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let sandbox = create_sandbox(&config, Some(SandboxBypassGuard::for_test()));
+        let sandbox = create_sandbox(&config, Some(SandboxBypassGuard::for_test())).unwrap();
         assert!(
             sandbox.sandbox_bypass().is_some(),
             "bypass guard must survive the wrapper"
@@ -658,5 +697,82 @@ mod tests {
             "inherited_from_parent"
         );
         assert_eq!(SandboxBypassPurpose::Test.as_str(), "test");
+    }
+
+    #[test]
+    fn missing_backend_and_unsupported_platform_return_error_instead_of_exiting() {
+        let config = crate::config::SandboxConfig::default();
+
+        let err = match create_sandbox_with_status(
+            &config,
+            None,
+            SandboxBackendStatus::MissingBackend("bwrap"),
+        ) {
+            Ok(_) => panic!("missing bwrap must return Err"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("bwrap"), "{err}");
+
+        let err = match create_sandbox_with_status(
+            &config,
+            None,
+            SandboxBackendStatus::UnsupportedPlatform,
+        ) {
+            Ok(_) => panic!("unsupported platform must return Err"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("unsupported"), "{err}");
+    }
+
+    #[cfg(feature = "cedar")]
+    #[test]
+    fn cedar_enforce_load_failure_returns_error_instead_of_exiting() {
+        let config = crate::config::SandboxConfig {
+            cedar: Some(crate::config::CedarConfig {
+                mode: crate::config::CedarMode::Enforce,
+                policy_file: Some(std::path::PathBuf::from("/nonexistent/dyson-policy.cedar")),
+            }),
+            ..Default::default()
+        };
+        let err = match create_sandbox(&config, Some(SandboxBypassGuard::for_test())) {
+            Ok(_) => panic!("broken enforce cedar policy must return Err"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("cedar"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn public_sandbox_enforces_policy_without_os_backend() {
+        let config = crate::config::SandboxConfig::default();
+        let sandbox = create_public_sandbox(&config).unwrap();
+        assert!(
+            sandbox.sandbox_bypass().is_none(),
+            "public sandbox must never enable sandbox_bypass"
+        );
+        let ctx = crate::tool::ToolContext::new(std::path::PathBuf::from("/tmp"));
+        // Shell and script execution are always denied.
+        let bash_dec = sandbox
+            .check("bash", &serde_json::json!({"command": "id"}), &ctx)
+            .await
+            .unwrap();
+        assert!(matches!(bash_dec, SandboxDecision::Deny { .. }), "{bash_dec:?}");
+        let script_dec = sandbox
+            .check_skill_script("id", std::path::Path::new("/tmp"), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            matches!(script_dec, SandboxDecision::Deny { .. }),
+            "{script_dec:?}"
+        );
+        // SSRF protection on web_fetch stays enforced.
+        let ssrf_dec = sandbox
+            .check(
+                "web_fetch",
+                &serde_json::json!({"url": "http://127.0.0.1/"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(ssrf_dec, SandboxDecision::Deny { .. }), "{ssrf_dec:?}");
     }
 }

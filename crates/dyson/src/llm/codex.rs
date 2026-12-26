@@ -312,7 +312,7 @@ impl LlmClient for CodexClient {
         );
 
         // -- Start MCP server if workspace is available --
-        let mut _mcp_server_handle: Option<tokio::task::JoinHandle<()>> = None;
+        let mut _mcp_server_handle: Option<crate::skill::mcp::serve::McpServerHandle> = None;
         let mut mcp_url: Option<String> = None;
         let mut mcp_token: Option<String> = None;
 
@@ -426,7 +426,11 @@ impl CliLineParser for StreamParserState {
             Ok(v) => v,
             Err(e) => {
                 if !line.is_empty() {
-                    tracing::warn!(error = %e, line_prefix = &line[..line.len().min(120)], "Codex CLI: malformed JSONL line");
+                    tracing::warn!(
+                        error = %e,
+                        line_prefix = crate::agent::result_formatter::preview(line, 120),
+                        "Codex CLI: malformed JSONL line"
+                    );
                 }
                 return events;
             }

@@ -562,3 +562,66 @@ async fn connection_limit_rejects_excess() {
     drop(held_streams);
     handle.abort();
 }
+
+/// Regression for security review finding #59: dropping the `McpServerHandle`
+/// (as happens when a CLI provider's stream ends) must abort the accept loop,
+/// release the listening socket, and abort open keep-alive connections so the
+/// turn's bearer token and tool set cannot be reused after the turn ends.
+#[tokio::test]
+async fn dropping_server_handle_stops_listener_and_open_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let server = make_server();
+    let (port, handle, token) = server.start().await.unwrap();
+    let addr = format!("127.0.0.1:{port}");
+
+    // Hold an authenticated HTTP/1.1 keep-alive connection open across the drop.
+    let mut keep_alive = TcpStream::connect(&addr).await.unwrap();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let raw_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+        body.len()
+    );
+    keep_alive.write_all(raw_req.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = keep_alive.read(&mut buf).await.unwrap();
+    let first_resp = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        first_resp.starts_with("HTTP/1.1 200"),
+        "server should answer while handle is alive: {first_resp}"
+    );
+
+    // Drop the guard (do NOT call abort() manually) — mimics stream drop.
+    drop(handle);
+
+    // Poll briefly until the aborted task finishes dropping its TcpListener.
+    let mut refused = false;
+    for _ in 0..40 {
+        match TcpStream::connect(&addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                refused = true;
+                break;
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+        }
+    }
+    assert!(refused, "port {port} must refuse new connections after handle drop");
+
+    // Existing keep-alive connection must also be torn down (no second 200).
+    let _ = keep_alive.write_all(raw_req.as_bytes()).await;
+    let mut buf2 = vec![0u8; 256];
+    let second = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        keep_alive.read(&mut buf2),
+    )
+    .await
+    .expect("keep-alive read should terminate promptly");
+    match second {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!(
+            "open keep-alive connection still received data after handle drop: {}",
+            String::from_utf8_lossy(&buf2[..n])
+        ),
+    }
+}

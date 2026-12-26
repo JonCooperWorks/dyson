@@ -138,6 +138,10 @@ impl Tool for SkillMarketplaceTool {
                     "type": "string",
                     "description": "Skill name, required for show/install/update/remove."
                 },
+                "sha256": {
+                    "type": "string",
+                    "description": "Reviewed 64-character hex SHA-256 digest from op='show'. Required for published agent skills ('agent-*') and verified on install/update whenever provided."
+                },
                 "force": {
                     "type": "boolean",
                     "description": "Overwrite an existing local skill on install."
@@ -155,13 +159,14 @@ impl Tool for SkillMarketplaceTool {
         let op = input["op"].as_str().unwrap_or("").trim();
         let marketplace = input["marketplace"].as_str().unwrap_or("").trim();
         let skill = input["skill"].as_str().unwrap_or("").trim();
+        let sha256 = input.get("sha256").and_then(serde_json::Value::as_str);
         let force = input["force"].as_bool().unwrap_or(false);
         match op {
             "list_sources" => list_sources().await,
             "list" => list_skills().await,
             "show" => show_skill(marketplace, skill).await,
-            "install" => install_skill(ctx, marketplace, skill, force).await,
-            "update" => install_skill(ctx, marketplace, skill, true).await,
+            "install" => install_skill(ctx, marketplace, skill, sha256, force).await,
+            "update" => install_skill(ctx, marketplace, skill, sha256, true).await,
             "remove" => remove_skill(ctx, skill).await,
             "" => Ok(ToolOutput::error("'op' is required")),
             other => Ok(ToolOutput::error(format!(
@@ -236,11 +241,11 @@ async fn show_skill(marketplace: &str, skill: &str) -> dyson_core::error::Result
         detail.skill.version,
         detail.skill.description,
         detail.skill.content_type,
-        detail
-            .skill
-            .sha256
-            .as_deref()
-            .unwrap_or(&detail.computed_sha256)
+        if detail.computed_sha256.trim().is_empty() {
+            detail.skill.sha256.as_deref().unwrap_or("")
+        } else {
+            &detail.computed_sha256
+        }
     );
     out.push_str("Preview:\n");
     out.push_str(&detail.preview);
@@ -251,6 +256,7 @@ async fn install_skill(
     ctx: &ToolContext,
     marketplace: &str,
     skill: &str,
+    sha256: Option<&str>,
     force: bool,
 ) -> dyson_core::error::Result<ToolOutput> {
     if marketplace.is_empty() || skill.is_empty() {
@@ -258,14 +264,23 @@ async fn install_skill(
             "'marketplace' and 'skill' are required for install",
         ));
     }
-    let body_path = format!(
-        "skill-marketplaces/{}/skills/{}/content",
-        url_component(marketplace),
-        url_component(skill)
-    );
+    let expected_sha256 = match normalize_expected_sha256(marketplace, sha256) {
+        Ok(expected) => expected,
+        Err(msg) => return Ok(ToolOutput::error(msg)),
+    };
+    let body_path = skill_content_path(marketplace, skill, expected_sha256);
     let package: SkillPackageBody = swarm_get(&body_path).await?;
     let ws = ctx.workspace("skill_marketplace")?;
-    match install_skill_package_to_workspace(ws, marketplace, skill, package, force).await {
+    match install_skill_package_to_workspace_pinned(
+        ws,
+        marketplace,
+        skill,
+        package,
+        force,
+        expected_sha256,
+    )
+    .await
+    {
         Ok(_outcome) => Ok(ToolOutput::success(format!(
             "Installed skill '{}' from marketplace '{}'. It is available at skills/{}/SKILL.md and will appear in <available_skills> after reload.",
             skill, marketplace, skill
@@ -285,6 +300,18 @@ pub async fn install_skill_package_to_workspace(
     skill: &str,
     package: SkillPackageBody,
     force: bool,
+) -> Result<SkillInstallOutcome, SkillInstallError> {
+    install_skill_package_to_workspace_pinned(workspace, marketplace, skill, package, force, None)
+        .await
+}
+
+async fn install_skill_package_to_workspace_pinned(
+    workspace: &crate::workspace::WorkspaceHandle,
+    marketplace: &str,
+    skill: &str,
+    package: SkillPackageBody,
+    force: bool,
+    expected_sha256: Option<&str>,
 ) -> Result<SkillInstallOutcome, SkillInstallError> {
     if package.marketplace_id != marketplace {
         return Err(SkillInstallError::Invalid(format!(
@@ -316,6 +343,15 @@ pub async fn install_skill_package_to_workspace(
     {
         return Err(SkillInstallError::Invalid(format!(
             "Declared package hash mismatch: declared {declared}, computed {computed}"
+        )));
+    }
+    if let Some(expected) = expected_sha256
+        && (!expected.eq_ignore_ascii_case(&package.computed_sha256)
+            || !expected.eq_ignore_ascii_case(&computed))
+    {
+        return Err(SkillInstallError::Invalid(format!(
+            "Skill changed since review: expected sha256 {expected}, got {}. Run op='show' to review the latest version and try again.",
+            package.computed_sha256
         )));
     }
 
@@ -460,6 +496,46 @@ fn marketplace_base_from_state_url(url: &str) -> Result<String, String> {
     Err(format!(
         "expected URL ending in {SWARM_INTERNAL_STATE_FILE_PATH}"
     ))
+}
+
+const AGENT_MARKETPLACE_PREFIX: &str = "agent-";
+
+fn is_agent_marketplace(marketplace: &str) -> bool {
+    marketplace
+        .strip_prefix(AGENT_MARKETPLACE_PREFIX)
+        .is_some_and(|id| !id.is_empty())
+}
+
+fn normalize_expected_sha256<'a>(
+    marketplace: &str,
+    expected: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    let expected = expected.map(str::trim).filter(|value| !value.is_empty());
+    let Some(expected) = expected else {
+        if is_agent_marketplace(marketplace) {
+            return Err(
+                "`sha256` from op='show' is required when installing or updating a published agent skill"
+                    .into(),
+            );
+        }
+        return Ok(None);
+    };
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("`sha256` must be a 64-character hex SHA-256 digest".into());
+    }
+    Ok(Some(expected))
+}
+
+fn skill_content_path(marketplace: &str, skill: &str, expected_sha256: Option<&str>) -> String {
+    let base = format!(
+        "skill-marketplaces/{}/skills/{}/content",
+        url_component(marketplace),
+        url_component(skill)
+    );
+    match expected_sha256 {
+        Some(sha256) => format!("{base}?sha256={}", sha256.to_ascii_lowercase()),
+        None => base,
+    }
 }
 
 fn url_component(value: &str) -> String {
@@ -624,5 +700,153 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(out, SkillRemoveError::NotInstalled));
+    }
+
+    #[test]
+    fn expected_sha256_validation_matches_swarm_contract() {
+        let valid = "a".repeat(64);
+        assert!(
+            normalize_expected_sha256("agent-box-1", None)
+                .unwrap_err()
+                .contains("sha256")
+        );
+        assert!(
+            normalize_expected_sha256("agent-box-1", Some("   "))
+                .unwrap_err()
+                .contains("sha256")
+        );
+        assert!(
+            normalize_expected_sha256("agent-box-1", Some("not-hex"))
+                .unwrap_err()
+                .contains("64-character hex")
+        );
+        assert_eq!(
+            normalize_expected_sha256("agent-box-1", Some(&valid)).unwrap(),
+            Some(valid.as_str())
+        );
+        assert_eq!(
+            normalize_expected_sha256("team-skills", None).unwrap(),
+            None
+        );
+        assert!(
+            normalize_expected_sha256("team-skills", Some("deadbeef"))
+                .unwrap_err()
+                .contains("64-character hex")
+        );
+        assert_eq!(
+            normalize_expected_sha256("team-skills", Some(&valid.to_uppercase())).unwrap(),
+            Some(valid.to_uppercase().as_str())
+        );
+    }
+
+    #[test]
+    fn content_path_appends_lowercase_sha256_query_when_pinned() {
+        let upper = "A".repeat(64);
+        let lower = "a".repeat(64);
+        assert_eq!(
+            skill_content_path("team-skills", "code-review", None),
+            "skill-marketplaces/team-skills/skills/code-review/content"
+        );
+        assert_eq!(
+            skill_content_path("agent-box-1", "code-review", Some(&upper)),
+            format!("skill-marketplaces/agent-box-1/skills/code-review/content?sha256={lower}")
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_install_rejects_changed_sha256_before_writing_skill_md() {
+        let skill_md = "---\nname: code-review\ndescription: Review code.\n---\n\nNew body.";
+        let computed_sha256 = sha256_hex(skill_md.as_bytes());
+        let stale_sha256 = "0".repeat(64);
+        assert_ne!(computed_sha256, stale_sha256);
+        let package = SkillPackageBody {
+            marketplace_id: "agent-box-1".into(),
+            marketplace_name: "Box 1 skills".into(),
+            name: "code-review".into(),
+            version: "0.1.0".into(),
+            description: "Review code.".into(),
+            declared_sha256: Some(computed_sha256.clone()),
+            computed_sha256: computed_sha256.clone(),
+            skill_md: skill_md.into(),
+        };
+        let ws = crate::workspace::InMemoryWorkspace::new();
+        let ctx = ToolContext::for_test_with_workspace(ws);
+        let workspace = ctx.workspace("test").unwrap().clone();
+
+        let err = install_skill_package_to_workspace_pinned(
+            &workspace,
+            "agent-box-1",
+            "code-review",
+            package.clone(),
+            false,
+            Some(&stale_sha256),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SkillInstallError::Invalid(msg) if msg.contains("Skill changed since review"))
+        );
+
+        {
+            let ws = workspace.read().await;
+            assert!(ws.get("skills/code-review/SKILL.md").is_none());
+            assert!(ws.get("skills/code-review/dyson-skill.json").is_none());
+        }
+
+        // Installing with the matching digest (case-insensitive) succeeds.
+        let upper = computed_sha256.to_uppercase();
+        let out = install_skill_package_to_workspace_pinned(
+            &workspace,
+            "agent-box-1",
+            "code-review",
+            package,
+            false,
+            Some(&upper),
+        )
+        .await
+        .unwrap();
+        assert!(out.installed);
+        assert_eq!(out.sha256, computed_sha256);
+        let ws = workspace.read().await;
+        assert_eq!(ws.get("skills/code-review/SKILL.md").unwrap(), skill_md);
+    }
+
+    #[tokio::test]
+    async fn tool_install_and_update_require_sha256_for_agent_marketplaces() {
+        let tool = SkillMarketplaceTool;
+        assert!(tool.input_schema()["properties"]["sha256"].is_object());
+
+        let ws = crate::workspace::InMemoryWorkspace::new();
+        let ctx = ToolContext::for_test_with_workspace(ws);
+        for op in ["install", "update"] {
+            let out = tool
+                .run(
+                    &json!({
+                        "op": op,
+                        "marketplace": "agent-box-1",
+                        "skill": "debug-logs"
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(out.is_error, "expected error for {op} without sha256");
+            assert!(out.content.contains("sha256"), "{}", out.content);
+        }
+
+        let bad = tool
+            .run(
+                &json!({
+                    "op": "install",
+                    "marketplace": "team-skills",
+                    "skill": "code-review",
+                    "sha256": "too-short"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(bad.is_error);
+        assert!(bad.content.contains("64-character hex"), "{}", bad.content);
     }
 }

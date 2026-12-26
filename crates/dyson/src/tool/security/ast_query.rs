@@ -168,6 +168,7 @@ impl Tool for AstQueryTool {
 
         let working_dir_canon = crate::tool::canonical_or_self(&ctx.working_dir);
         let cyber_ws = ctx.cyber_workspace.clone();
+        let confined = ctx.sandbox_bypass.is_none() || cyber_ws.is_some();
 
         // CPU-bound: compile query + walk AST.
         let results = tokio::task::spawn_blocking(move || {
@@ -178,6 +179,7 @@ impl Tool for AstQueryTool {
                 &working_dir_canon,
                 include_glob.as_deref(),
                 cyber_ws.as_deref(),
+                confined,
             )
         })
         .await
@@ -223,6 +225,7 @@ pub fn execute_query_string(
         &working_dir_canon,
         include_glob,
         None,
+        true,
     ))
 }
 
@@ -234,6 +237,7 @@ fn run_query(
     working_dir_canon: &std::path::Path,
     include_glob: Option<&str>,
     cyber_ws: Option<&std::path::Path>,
+    confined: bool,
 ) -> Vec<String> {
     let mut results = Vec::new();
     let mut total_bytes = 0usize;
@@ -249,13 +253,20 @@ fn run_query(
             break;
         }
 
-        let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        if let Some(ws) = cyber_ws {
-            let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-            if crate::cyber::validate_cyber_read_path(ws, &canon).is_err() {
+        let path = entry.path();
+        if confined {
+            let Ok(canon) = path.canonicalize() else {
+                continue;
+            };
+            if !canon.starts_with(working_dir_canon) {
+                continue;
+            }
+            if let Some(ws) = cyber_ws
+                && crate::cyber::validate_cyber_read_path(ws, &canon).is_err()
+            {
                 continue;
             }
         }
@@ -606,6 +617,35 @@ mod tests {
         assert!(
             output.content.contains("language"),
             "output: {}",
+            output.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ast_query_skips_file_symlinks_escaping_working_dir() {
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_rs = outside.path().join("secret.rs");
+        std::fs::write(&outside_rs, "fn leaked_fn() {}\n").unwrap();
+        std::fs::write(work.path().join("inside.rs"), "fn safe_fn() {}\n").unwrap();
+        std::os::unix::fs::symlink(&outside_rs, work.path().join("link.rs")).unwrap();
+
+        let output = AstQueryTool
+            .run(
+                &serde_json::json!({
+                    "query": "(function_item name: (identifier) @fn)",
+                    "language": "rust"
+                }),
+                &ToolContext::for_test(work.path()),
+            )
+            .await
+            .unwrap();
+        assert!(!output.is_error, "error: {}", output.content);
+        assert!(output.content.contains("safe_fn"), "{}", output.content);
+        assert!(
+            !output.content.contains("leaked_fn"),
+            "symlinked outside file must not be queried: {}",
             output.content
         );
     }

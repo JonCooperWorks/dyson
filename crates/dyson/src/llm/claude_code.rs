@@ -345,8 +345,9 @@ impl LlmClient for ClaudeCodeClient {
         // -- Start MCP server if workspace is available --
         //
         // The server lives as a tokio task for the duration of the LLM turn.
-        // When the stream is dropped, the handle is dropped, stopping the server.
-        let mut _mcp_server_handle: Option<tokio::task::JoinHandle<()>> = None;
+        // `McpServerHandle` aborts the accept loop and its connection JoinSet
+        // when dropped at the end of the stream.
+        let mut _mcp_server_handle: Option<crate::skill::mcp::serve::McpServerHandle> = None;
         let mut mcp_config_json: Option<String> = None;
         let mut mcp_config_file: Option<TempMcpConfig> = None;
 
@@ -604,7 +605,11 @@ impl CliLineParser for StreamParserState {
             Ok(v) => v,
             Err(e) => {
                 if !line.is_empty() {
-                    tracing::warn!(error = %e, line_prefix = &line[..line.len().min(120)], "Claude Code: malformed JSONL line");
+                    tracing::warn!(
+                        error = %e,
+                        line_prefix = crate::agent::result_formatter::preview(line, 120),
+                        "Claude Code: malformed JSONL line"
+                    );
                 }
                 return events;
             }

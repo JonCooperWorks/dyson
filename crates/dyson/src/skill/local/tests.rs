@@ -824,3 +824,32 @@ async fn script_skill_without_a_sandbox_refuses_to_run() {
     assert!(out.content.contains("no sandbox"), "{}", out.content);
     assert!(!marker.exists());
 }
+
+#[test]
+fn crlf_plain_content_with_multibyte_char_does_not_panic() {
+    // Regression for security review finding #61: CRLF line endings caused
+    // `line.len() + 1` offsets to drift by 1 byte per line and slice inside
+    // a multi-byte UTF-8 character.
+    let content = "Title\r\nline 2\r\nline 4\r\nline 5 caf\u{e9}\r\n\r\nbody\r\n";
+    let skill = LocalSkill::parse(content, "crlf-plain", Path::new("SKILL.md")).unwrap();
+    assert_eq!(skill.skill_description(), "Title");
+    assert_eq!(skill.body(), "body");
+}
+
+#[test]
+fn crlf_malformed_frontmatter_with_multibyte_char_does_not_panic() {
+    let content = "---\r\nname: x\r\nauthor: y\r\nversion: 1\r\ndescription: caf\u{e9}\r\n\r\nbody";
+    let skill = LocalSkill::parse(content, "crlf-fm", Path::new("SKILL.md")).unwrap();
+    assert_eq!(skill.skill_description(), "caf\u{e9}");
+    assert_eq!(skill.body(), "body");
+}
+
+#[test]
+fn plain_content_trimmed_first_line_preserves_body_offset() {
+    // Leading/trailing whitespace on the first line must not skew the body
+    // start offset into a multi-byte character or earlier text.
+    let content = "  Caf\u{e9}   \nsecond line\n\nactual body";
+    let (desc, body) = super::split_plain_content(content);
+    assert_eq!(desc, "Caf\u{e9}");
+    assert_eq!(body, "actual body");
+}

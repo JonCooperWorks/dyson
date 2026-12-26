@@ -15,8 +15,10 @@ use super::*;
 pub(crate) struct McpServerInfo {
     /// The port the server is listening on (127.0.0.1).
     pub port: u16,
-    /// The server task handle — drop to stop the server.
-    pub handle: tokio::task::JoinHandle<()>,
+    /// Abort-on-drop guard for the server accept task and its connection
+    /// `JoinSet` — dropping this guard stops the server and closes open
+    /// connections.
+    pub handle: crate::skill::mcp::serve::McpServerHandle,
     /// Bearer token for authenticating requests.
     pub token: String,
     /// The base URL for the MCP endpoint (e.g., "http://127.0.0.1:{port}/mcp").

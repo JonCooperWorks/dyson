@@ -65,6 +65,10 @@ pub struct PolicySandbox {
     policies: PolicyTable,
     /// Working directory for path resolution and bash sandboxing.
     working_dir: PathBuf,
+    /// When true, deny `bash` and skill-script execution outright instead of
+    /// wrapping them with an OS backend (`bwrap` / `container`). Used for
+    /// public agents in environments without an OS sandbox binary.
+    deny_process_exec: bool,
 }
 
 impl PolicySandbox {
@@ -79,7 +83,20 @@ impl PolicySandbox {
         Self {
             policies,
             working_dir: working_dir.to_path_buf(),
+            deny_process_exec: false,
         }
+    }
+
+    /// Create a policy-only sandbox that enforces all application-level
+    /// tool/path/SSRF policies and denies all OS process execution (`bash`
+    /// and skill scripts), without requiring `bwrap` or `container`.
+    pub fn new_policy_only(
+        tool_policies: &HashMap<String, ToolPolicyConfig>,
+        working_dir: &Path,
+    ) -> Self {
+        let mut sandbox = Self::new(tool_policies, working_dir);
+        sandbox.deny_process_exec = true;
+        sandbox
     }
 }
 
@@ -95,7 +112,15 @@ impl Sandbox for PolicySandbox {
 
         match tool_name {
             // ----- Bash: OS-level enforcement -----
-            "bash" => check_bash(input, &policy, &self.working_dir),
+            "bash" => {
+                if self.deny_process_exec {
+                    return Ok(SandboxDecision::Deny {
+                        reason: "bash denied: policy-only sandbox has no OS isolation backend"
+                            .into(),
+                    });
+                }
+                check_bash(input, &policy, &self.working_dir)
+            }
 
             // ----- File read tools -----
             "read_file" | "list_files" | "search_files" | "send_file" => {
@@ -204,6 +229,13 @@ impl Sandbox for PolicySandbox {
         skill_dir: &Path,
         _ctx: &ToolContext,
     ) -> Result<SandboxDecision> {
+        if self.deny_process_exec {
+            return Ok(SandboxDecision::Deny {
+                reason:
+                    "script skill execution denied: policy-only sandbox has no OS isolation backend"
+                        .into(),
+            });
+        }
         let policy = skill_script_policy(self.policies.get("bash"), skill_dir);
         check_bash(
             &serde_json::json!({ "command": command }),

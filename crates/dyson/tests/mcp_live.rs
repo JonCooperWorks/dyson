@@ -88,9 +88,11 @@ async fn elicitation_tool_registers_when_client_advertises_elicitation() {
     let names: Vec<String> = skill.tools().iter().map(|t| t.name().to_string()).collect();
     eprintln!("tools: {names:?}");
     assert!(
-        names.iter().any(|n| n == "trigger-elicitation-request"),
+        names
+            .iter()
+            .any(|n| n == "mcp__everything__trigger-elicitation-request"),
         "advertising elicitation should make the server register \
-         trigger-elicitation-request; got {names:?}"
+         mcp__everything__trigger-elicitation-request; got {names:?}"
     );
 }
 
@@ -107,8 +109,8 @@ async fn task_required_tool_runs_through_task_lifecycle() {
     let tool = skill
         .tools()
         .iter()
-        .find(|t| t.name() == "simulate-research-query")
-        .expect("everything exposes simulate-research-query")
+        .find(|t| t.name() == "mcp__everything__simulate-research-query")
+        .expect("everything exposes mcp__everything__simulate-research-query")
         .clone();
 
     let out = tool
@@ -142,8 +144,8 @@ async fn server_originated_roots_list_round_trips() {
     let tool = skill
         .tools()
         .iter()
-        .find(|t| t.name() == "get-roots-list")
-        .expect("everything server exposes get-roots-list")
+        .find(|t| t.name() == "mcp__everything__get-roots-list")
+        .expect("everything server exposes mcp__everything__get-roots-list")
         .clone();
 
     let out = tool

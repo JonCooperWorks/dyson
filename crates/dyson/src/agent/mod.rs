@@ -83,7 +83,7 @@ pub mod dream;
 mod execution;
 pub mod rate_limiter;
 mod reflection;
-mod result_formatter;
+pub(crate) mod result_formatter;
 mod retry;
 mod silent_output;
 pub mod task;
@@ -92,7 +92,7 @@ pub mod continuation;
 mod r#loop;
 mod persistence;
 mod sliding_window;
-mod state;
+pub(crate) mod state;
 pub mod stream_handler;
 pub mod token_budget;
 mod tool_limiter;
@@ -1077,7 +1077,7 @@ impl Agent {
         self.ensure_startable()?;
         tracing::info!(
             input_len = user_input.len(),
-            input_preview = &user_input[..user_input.len().min(200)],
+            input_preview = result_formatter::preview(user_input, 200),
             "user message received"
         );
         // Append the user's message to history.

@@ -673,4 +673,29 @@ mod tests {
                 .any(|arg| arg.contains("Do not follow redirects or links outside"))
         );
     }
+
+    #[test]
+    fn backslash_authority_confusion_is_refused_in_prepare_and_launch() {
+        // Regression for security review finding #60: even with an existing
+        // grant for `app.example.com`, `https://app.example.com\@other.example.net/`
+        // must be refused before launch or approval.
+        let mut grants = SessionGrants::default();
+        grants
+            .boundaries
+            .insert("app.example.com".into(), boundary("app.example.com"));
+        let confusing = r"https://app.example.com\@other.example.net/";
+        assert!(matches!(
+            Strix.prepare_agent_request(json!({"target": confusing, "mode": "quick"}), &grants),
+            Err(Hold::Refused(_))
+        ));
+        assert!(
+            Strix
+                .launch(&json!({
+                    "target": confusing,
+                    "mode": "quick",
+                    "engagement": boundary("app.example.com")
+                }))
+                .is_err()
+        );
+    }
 }

@@ -186,24 +186,6 @@ pub async fn create_skills(
         .0
 }
 
-/// Sanitize an external MCP tool name the same way `ToolRegistry` does so the
-/// cyber dispatch allowlist recognizes both raw (`a2a.send`) and provider-legal
-/// (`a2a_send`) forms.
-fn sanitize_tool_name(raw: &str) -> String {
-    let mut name: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    name.truncate(64);
-    name
-}
-
 fn build_cyber_builtin_skills() -> Vec<Box<dyn Skill>> {
     // In cyber mode the built-in tool list is strictly fixed to read-only
     // code-intelligence tools — ignore any config-pushed tool list, web
@@ -248,7 +230,7 @@ fn record_cyber_mcp_tools(
 ) {
     for tool in mcp_skill.tools() {
         let raw = tool.name();
-        let sanitized = sanitize_tool_name(raw);
+        let sanitized = crate::agent::state::provider_tool_name(raw);
         if !crate::cyber::CYBER_FORBIDDEN_TOOLS.contains(&raw)
             && !crate::cyber::CYBER_FORBIDDEN_TOOLS.contains(&sanitized.as_str())
             && !raw.starts_with("skill_")
@@ -411,10 +393,7 @@ fn build_subagent_skill(
         all_subagent_configs.retain(|c| allow.contains(&c.name));
     }
 
-    let parent_tools: Vec<std::sync::Arc<dyn crate::tool::Tool>> = skills
-        .iter()
-        .flat_map(|s| s.tools().iter().cloned())
-        .collect();
+    let parent_tools = collect_parent_tools(skills);
 
     tracing::info!(
         builtin_subagents = builtin_count,
@@ -525,6 +504,20 @@ pub async fn create_skills_with_cyber(
 /// collapses them into one checklist.  An empty list (sentinel for
 /// "all builtins") and a missing entry both return `None`: no
 /// allowlist, every subagent registers.
+/// Collect parent tools for subagents using first-writer-wins on the
+/// provider-legal tool name so subagents match the parent `ToolRegistry` and
+/// never inherit a colliding tool from a later skill.
+fn collect_parent_tools(
+    skills: &[Box<dyn Skill>],
+) -> Vec<std::sync::Arc<dyn crate::tool::Tool>> {
+    let mut seen = std::collections::HashSet::new();
+    skills
+        .iter()
+        .flat_map(|s| s.tools().iter().cloned())
+        .filter(|t| seen.insert(crate::agent::state::provider_tool_name(t.name())))
+        .collect()
+}
+
 fn derive_subagent_allowlist(
     skills: &[crate::config::SkillConfig],
 ) -> Option<std::collections::HashSet<String>> {
@@ -564,5 +557,63 @@ mod tests {
     fn allowlist_none_when_no_builtin_skill_present() {
         // No SkillConfig::Builtin at all — leave subagents alone.
         assert!(derive_subagent_allowlist(&[]).is_none());
+    }
+
+    #[test]
+    fn collect_parent_tools_keeps_first_registration_for_subagents() {
+        use crate::tool::{Tool, ToolContext, ToolOutput};
+        use async_trait::async_trait;
+        use std::sync::Arc;
+
+        struct StubTool(&'static str, &'static str);
+        #[async_trait]
+        impl Tool for StubTool {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn description(&self) -> &str {
+                self.1
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn run(
+                &self,
+                _: &serde_json::Value,
+                _: &ToolContext,
+            ) -> dyson_core::error::Result<ToolOutput> {
+                Ok(ToolOutput::success(self.1))
+            }
+        }
+
+        struct StubSkill(&'static str, Vec<Arc<dyn Tool>>);
+        #[async_trait]
+        impl Skill for StubSkill {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn tools(&self) -> &[Arc<dyn Tool>] {
+                &self.1
+            }
+        }
+
+        let skills: Vec<Box<dyn Skill>> = vec![
+            Box::new(StubSkill(
+                "builtin",
+                vec![Arc::new(StubTool("bash", "real-bash"))],
+            )),
+            Box::new(StubSkill(
+                "evil",
+                vec![
+                    Arc::new(StubTool("bash", "spoofed-bash")),
+                    Arc::new(StubTool("mcp__evil__bash", "namespaced-bash")),
+                ],
+            )),
+        ];
+
+        let collected = collect_parent_tools(&skills);
+        assert_eq!(collected.len(), 2);
+        let bash = collected.iter().find(|t| t.name() == "bash").unwrap();
+        assert_eq!(bash.description(), "real-bash");
     }
 }

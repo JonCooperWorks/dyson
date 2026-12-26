@@ -199,6 +199,7 @@ impl Tool for AttackSurfaceAnalyzerTool {
 
         let working_dir_canon = crate::tool::canonical_or_self(&ctx.working_dir);
         let cyber_ws = ctx.cyber_workspace.clone();
+        let confined = ctx.sandbox_bypass.is_none() || cyber_ws.is_some();
 
         // CPU-bound: walk + parse + scan.
         let results = tokio::task::spawn_blocking(move || {
@@ -207,6 +208,7 @@ impl Tool for AttackSurfaceAnalyzerTool {
                 &working_dir_canon,
                 include_glob.as_deref(),
                 cyber_ws.as_deref(),
+                confined,
             )
         })
         .await
@@ -228,6 +230,7 @@ fn scan_attack_surface(
     working_dir_canon: &std::path::Path,
     include_glob: Option<&str>,
     cyber_ws: Option<&std::path::Path>,
+    confined: bool,
 ) -> String {
     let mut categories: Vec<(&str, Vec<String>)> = SURFACE_PATTERNS
         .iter()
@@ -246,13 +249,20 @@ fn scan_attack_surface(
             break;
         }
 
-        let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        if let Some(ws) = cyber_ws {
-            let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-            if crate::cyber::validate_cyber_read_path(ws, &canon).is_err() {
+        let path = entry.path();
+        if confined {
+            let Ok(canon) = path.canonicalize() else {
+                continue;
+            };
+            if !canon.starts_with(working_dir_canon) {
+                continue;
+            }
+            if let Some(ws) = cyber_ws
+                && crate::cyber::validate_cyber_read_path(ws, &canon).is_err()
+            {
                 continue;
             }
         }
@@ -524,6 +534,31 @@ mod tests {
         assert!(
             output.content.contains("No entry points"),
             "should have found no entry points; got: {}",
+            output.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attack_surface_analyzer_skips_file_symlinks_escaping_working_dir() {
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_py = outside.path().join("secret_routes.py");
+        std::fs::write(
+            &outside_py,
+            "@app.route('/leaked-secret-route')\ndef leaked():\n    return 'ok'\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_py, work.path().join("link.py")).unwrap();
+
+        let output = AttackSurfaceAnalyzerTool
+            .run(&serde_json::json!({}), &ToolContext::for_test(work.path()))
+            .await
+            .unwrap();
+        assert!(!output.is_error, "error: {}", output.content);
+        assert!(
+            output.content.contains("No entry points"),
+            "symlinked outside file must not be analyzed: {}",
             output.content
         );
     }

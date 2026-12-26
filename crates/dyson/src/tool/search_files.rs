@@ -118,6 +118,7 @@ impl Tool for SearchFilesTool {
 
         let working_dir_canon = crate::tool::canonical_or_self(&ctx.working_dir);
         let cyber_ws = ctx.cyber_workspace.clone();
+        let confined = ctx.sandbox_bypass.is_none() || cyber_ws.is_some();
 
         let pattern_owned = pattern_str.to_string();
         // Walk and search — this is CPU-bound, so run in a blocking task.
@@ -130,13 +131,22 @@ impl Tool for SearchFilesTool {
                     break;
                 }
 
-                let path = entry.path();
-                if !path.is_file() {
+                // Check the directory entry's own (lstat) file type so file
+                // symlinks are never followed outside the working directory.
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                     continue;
                 }
-                if let Some(ref ws) = cyber_ws {
-                    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-                    if crate::cyber::validate_cyber_read_path(ws, &canon).is_err() {
+                let path = entry.path();
+                if confined {
+                    let Ok(canon) = path.canonicalize() else {
+                        continue;
+                    };
+                    if !canon.starts_with(&working_dir_canon) {
+                        continue;
+                    }
+                    if let Some(ref ws) = cyber_ws
+                        && crate::cyber::validate_cyber_read_path(ws, &canon).is_err()
+                    {
                         continue;
                     }
                 }
@@ -541,5 +551,48 @@ mod tests {
             .unwrap();
         assert!(!output.is_error);
         assert!(output.content.contains("No matches"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_skips_file_symlinks_escaping_working_dir() {
+        // Regression for security review finding #62: directory walks must not
+        // follow file symlinks out of the working directory.
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret_file = outside.path().join("secret.rs");
+        std::fs::write(&secret_file, "fn leaked_secret_token() {}\n").unwrap();
+        std::fs::write(work.path().join("inside.rs"), "fn normal() {}\n").unwrap();
+        std::os::unix::fs::symlink(&secret_file, work.path().join("link.rs")).unwrap();
+
+        let tool = SearchFilesTool;
+        let ctx = ToolContext::for_test(work.path());
+
+        // Regex mode
+        let out = tool
+            .run(&serde_json::json!({"pattern": "leaked_secret_token"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert!(
+            out.content.contains("No matches"),
+            "symlinked outside file must not be searched: {}",
+            out.content
+        );
+
+        // AST mode
+        let out_ast = tool
+            .run(
+                &serde_json::json!({"pattern": "leaked_secret_token", "ast": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out_ast.is_error);
+        assert!(
+            out_ast.content.contains("No matches"),
+            "symlinked outside file must not be searched in AST mode: {}",
+            out_ast.content
+        );
     }
 }

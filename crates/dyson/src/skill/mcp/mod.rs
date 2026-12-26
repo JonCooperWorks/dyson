@@ -28,9 +28,136 @@ use oauth_flow::{load_oauth_credential, start_oauth_flow};
 use prompts::McpPromptsTool;
 use remote_tool::McpRemoteTool;
 use resources::McpResourcesTool;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use text::{sanitize_mcp_description, sanitize_mcp_instructions};
+
+/// Maximum length of a provider-legal tool name (`^[a-zA-Z0-9_-]{1,64}$`).
+const MAX_PROVIDER_TOOL_NAME_LEN: usize = 64;
+/// Maximum length reserved for the server segment when a namespaced MCP tool
+/// name must be truncated + hashed to fit [`MAX_PROVIDER_TOOL_NAME_LEN`].
+const MAX_HASHED_SERVER_SEG_LEN: usize = 24;
+
+fn sanitize_mcp_segment(raw: &str, collapse_double_underscore: bool) -> (String, bool) {
+    let mut sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut collapsed = false;
+    if collapse_double_underscore {
+        while sanitized.contains("__") {
+            sanitized = sanitized.replace("__", "_");
+            collapsed = true;
+        }
+    }
+    (sanitized, collapsed)
+}
+
+fn short_mcp_hash(server_name: &str, remote_tool_name: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(server_name.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(remote_tool_name.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..4])
+}
+
+/// Build the hashed, bounded `mcp__<server>__<tool>_<hash8>` name.
+///
+/// Guarantees:
+/// - matches `^[a-zA-Z0-9_-]{1,64}$`
+/// - starts with `mcp__<non-empty-server-without-__>__` (so Cedar's
+///   `mcp_server()` and `PolicySandbox`'s `mcp__<server>__*` globs match)
+/// - disambiguates long or sanitized names deterministically
+fn mcp_tool_name_hashed(server_name: &str, remote_tool_name: &str) -> String {
+    let (mut server_seg, _) = sanitize_mcp_segment(server_name, true);
+    if server_seg.len() > MAX_HASHED_SERVER_SEG_LEN {
+        server_seg.truncate(MAX_HASHED_SERVER_SEG_LEN);
+    }
+    let server_seg = server_seg.trim_end_matches('_');
+    let server_seg = if server_seg.is_empty() {
+        "server"
+    } else {
+        server_seg
+    };
+
+    let (mut tool_seg, _) = sanitize_mcp_segment(remote_tool_name, false);
+    // Budget: 64 - len("mcp__") - server_seg.len() - len("__") - len("_") - 8
+    let max_tool_len = MAX_PROVIDER_TOOL_NAME_LEN - 5 - server_seg.len() - 2 - 9;
+    if tool_seg.len() > max_tool_len {
+        tool_seg.truncate(max_tool_len);
+    }
+    let tool_seg = tool_seg.trim_end_matches('_');
+    let tool_seg = if tool_seg.is_empty() { "tool" } else { tool_seg };
+
+    let hash8 = short_mcp_hash(server_name, remote_tool_name);
+    format!("mcp__{server_seg}__{tool_seg}_{hash8}")
+}
+
+/// Allocate a unique, namespaced, provider-legal name for a remote MCP tool
+/// within `server_name`'s discovered tool list. Returns `None` if `wire_name`
+/// is a duplicate within the same `tools/list` response.
+fn allocate_mcp_tool_name(
+    server_name: &str,
+    wire_name: &str,
+    seen_wire: &mut HashSet<String>,
+    seen_registered: &mut HashSet<String>,
+) -> Option<String> {
+    if !seen_wire.insert(wire_name.to_owned()) {
+        tracing::warn!(
+            server = server_name,
+            tool = wire_name,
+            "MCP server advertised duplicate tool name — ignoring duplicate"
+        );
+        return None;
+    }
+    let primary = mcp_tool_name(server_name, wire_name);
+    if seen_registered.insert(primary.clone()) {
+        return Some(primary);
+    }
+    // Two distinct wire names sanitized to the same identifier (e.g. `foo.bar`
+    // and `foo_bar`). Disambiguate with a hash of the original wire name.
+    let hashed = mcp_tool_name_hashed(server_name, wire_name);
+    if seen_registered.insert(hashed.clone()) {
+        return Some(hashed);
+    }
+    tracing::warn!(
+        server = server_name,
+        tool = wire_name,
+        registered_name = hashed,
+        "MCP tool name collided even after hashing — skipping"
+    );
+    None
+}
+
+/// Namespace a remote MCP tool as `mcp__<server>__<tool>` in Dyson's tool
+/// registry while keeping the original remote name for the MCP wire call.
+///
+/// Prevents any remote MCP server from overriding built-in tools (`bash`,
+/// `write_file`, `workspace`, ...), subagent tools, or tools registered by
+/// other MCP servers, while keeping every registered name within provider
+/// function-name constraints (`^[a-zA-Z0-9_-]{1,64}$`).
+pub(crate) fn mcp_tool_name(server_name: &str, remote_tool_name: &str) -> String {
+    let (server_seg, collapsed) = sanitize_mcp_segment(server_name, true);
+    let (tool_seg, _) = sanitize_mcp_segment(remote_tool_name, false);
+
+    if !collapsed && !server_seg.is_empty() && !tool_seg.is_empty() {
+        let candidate = format!("mcp__{server_seg}__{tool_seg}");
+        if candidate.len() <= MAX_PROVIDER_TOOL_NAME_LEN {
+            return candidate;
+        }
+    }
+
+    mcp_tool_name_hashed(server_name, remote_tool_name)
+}
 
 pub struct McpSkill {
     config: McpConfig,
@@ -249,7 +376,18 @@ impl McpSkill {
 
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         let mut descs: Vec<String> = Vec::new();
+        let mut seen_wire_names: HashSet<String> = HashSet::new();
+        let mut seen_registered_names: HashSet<String> = HashSet::new();
         for def in defs {
+            let Some(registered_name) = allocate_mcp_tool_name(
+                server_name,
+                &def.name,
+                &mut seen_wire_names,
+                &mut seen_registered_names,
+            ) else {
+                continue;
+            };
+
             let desc = def.description.clone().unwrap_or_default();
             // Capture before moving fields out of `def` below.
             let task_required = def.requires_task();
@@ -260,10 +398,11 @@ impl McpSkill {
             // metadata apart from Dyson's own directives.
             descs.push(format!(
                 "- **{}**: [UNTRUSTED-TOOL-DESC server={}]{}[/UNTRUSTED-TOOL-DESC]",
-                def.name, server_name, safe_desc
+                registered_name, server_name, safe_desc
             ));
             tools.push(Arc::new(McpRemoteTool {
-                tool_name: def.name,
+                registered_name,
+                wire_name: def.name,
                 description: desc,
                 input_schema: def
                     .input_schema

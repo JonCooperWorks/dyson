@@ -160,6 +160,10 @@ pub async fn run(
     let mut settings = dyson::config::loader::load_settings(config_path.as_deref())?;
     super::apply_overrides(&mut settings, sandbox_bypass, provider, base_url, workspace)?;
 
+    // Fail fast at startup if the configured sandbox backend (or Cedar enforce
+    // policy) cannot be initialized, rather than deferring to the first chat.
+    let _ = dyson::sandbox::create_sandbox(&settings.sandbox, settings.sandbox_bypass.clone())?;
+
     tracing::info!(
         model = settings.agent.model,
         provider = ?settings.agent.provider,

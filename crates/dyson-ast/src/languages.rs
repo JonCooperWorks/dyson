@@ -409,11 +409,16 @@ pub fn walk_dir(dir: &std::path::Path) -> ignore::Walk {
 /// Like [`walk_dir`], but restricts the walk to files matching `include_glob`
 /// when one is supplied (e.g. `"*.rs"`).  An unparseable glob is ignored and
 /// the walk proceeds unfiltered, matching the prior per-tool behavior.
+///
+/// Symlinks (both directory and file symlinks) are skipped during the walk so
+/// directory tools cannot follow a symlink out of the working directory.
 pub fn walk_dir_filtered(dir: &std::path::Path, include_glob: Option<&str>) -> ignore::Walk {
     let mut builder = ignore::WalkBuilder::new(dir);
     builder.hidden(false);
     builder.git_ignore(true);
     builder.git_global(true);
+    builder.follow_links(false);
+    builder.filter_entry(|entry| entry.depth() == 0 || !entry.path_is_symlink());
 
     if let Some(glob) = include_glob {
         let mut types_builder = ignore::types::TypesBuilder::new();

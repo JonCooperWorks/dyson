@@ -48,16 +48,26 @@ impl Tool for ListFilesTool {
 
     async fn run(&self, input: &serde_json::Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let pattern = crate::tool::required_str(input, "pattern", "list_files")?;
+        let confined = ctx.cyber_workspace.is_some() || ctx.sandbox_bypass.is_none();
 
-        if ctx.cyber_workspace.is_some()
+        if confined
             && (pattern.starts_with('/')
-                || std::path::Path::new(pattern)
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir)))
+                || std::path::Path::new(pattern).is_absolute()
+                || std::path::Path::new(pattern).components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                }))
         {
-            return Ok(ToolOutput::error(
-                "cyber workspace confinement: glob pattern cannot be absolute or contain '..'",
-            ));
+            let msg = if ctx.cyber_workspace.is_some() {
+                "cyber workspace confinement: glob pattern cannot be absolute or contain '..'"
+            } else {
+                "sandbox confinement: glob pattern cannot be absolute or contain '..'"
+            };
+            return Ok(ToolOutput::error(msg));
         }
 
         let base_dir = match input["path"].as_str() {
@@ -95,14 +105,20 @@ impl Tool for ListFilesTool {
             }
             match entry {
                 Ok(path) => {
-                    if let Some(ws) = &ctx.cyber_workspace {
-                        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
-                        if crate::cyber::validate_cyber_read_path(ws, &canon).is_err() {
+                    if confined {
+                        let Ok(canon) = path.canonicalize() else {
+                            continue;
+                        };
+                        if !canon.starts_with(&working_dir_canon) {
+                            continue;
+                        }
+                        if let Some(ws) = &ctx.cyber_workspace
+                            && crate::cyber::validate_cyber_read_path(ws, &canon).is_err()
+                        {
                             continue;
                         }
                     }
-                    // Make path relative to working dir without a per-file
-                    // canonicalize() syscall.
+                    // Make path relative to working dir.
                     let rel = path
                         .strip_prefix(&working_dir_canon)
                         .map(std::path::Path::to_path_buf)
@@ -202,5 +218,82 @@ mod tests {
             .unwrap();
         assert!(!output.is_error);
         assert!(output.content.contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn list_files_rejects_absolute_and_parent_traversal_patterns_when_sandboxed() {
+        // Regression for security review finding #63.
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "top secret").unwrap();
+        std::fs::write(work.path().join("inside.txt"), "ok").unwrap();
+
+        let tool = ListFilesTool;
+        let ctx = ToolContext::for_test(work.path());
+
+        let abs_pattern = format!("{}/*", outside.path().display());
+        for bad_pattern in [abs_pattern.as_str(), "/etc/*", "../*", "sub/../../etc/*"] {
+            let out = tool
+                .run(
+                    &serde_json::json!({"path": ".", "pattern": bad_pattern}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(
+                out.is_error,
+                "pattern {bad_pattern:?} must be refused under sandbox: {}",
+                out.content
+            );
+            assert!(
+                out.content.contains("confinement"),
+                "unexpected error for {bad_pattern:?}: {}",
+                out.content
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_files_drops_symlink_results_escaping_working_dir() {
+        // Regression for security review finding #63 (symlink escape via glob).
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "top secret").unwrap();
+        std::fs::write(work.path().join("inside.txt"), "ok").unwrap();
+        std::os::unix::fs::symlink(&secret, work.path().join("escape_file.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), work.path().join("escape_dir")).unwrap();
+
+        let tool = ListFilesTool;
+        let ctx = ToolContext::for_test(work.path());
+
+        let out = tool
+            .run(&serde_json::json!({"pattern": "*"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("inside.txt"), "{}", out.content);
+        assert!(
+            !out.content.contains("escape_file.txt"),
+            "symlink to outside file must be dropped: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("escape_dir"),
+            "symlink to outside dir must be dropped: {}",
+            out.content
+        );
+
+        let out_nested = tool
+            .run(&serde_json::json!({"pattern": "escape_dir/*"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!out_nested.is_error, "{}", out_nested.content);
+        assert!(
+            out_nested.content.contains("No files matched"),
+            "glob traversing symlinked dir outside working dir must return nothing: {}",
+            out_nested.content
+        );
     }
 }

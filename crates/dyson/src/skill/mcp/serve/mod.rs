@@ -70,7 +70,8 @@
 //   - Single endpoint: POST /mcp — all JSON-RPC requests go here
 //   - Each request is a complete JSON-RPC 2.0 message
 //   - Responses are JSON-RPC 2.0 responses
-//   - The server runs as a tokio task; aborting the JoinHandle stops it
+//   - The server runs as a tokio task; `McpServerHandle` aborts it (and
+//     its owned `JoinSet` of in-flight connection tasks) when dropped.
 //
 // Tool execution flow:
 //
@@ -92,10 +93,11 @@
 //
 //   The server's lifetime is tied to the LLM stream:
 //     1. ClaudeCodeClient::stream() creates the server + starts it
-//     2. The JoinHandle is moved into the async_stream closure
+//     2. The `McpServerHandle` guard is moved into the stream's `keep_alive` bag
 //     3. When the stream is dropped (turn complete or cancelled),
-//        the JoinHandle is dropped, which aborts the tokio task
-//     4. The server stops, the port is freed
+//        `McpServerHandle::drop` aborts the accept task, closing the listener
+//        and aborting all open connection tasks in its `JoinSet`
+//     4. The server stops, active connections close, and the port is freed
 //
 //   This means a new server is created per LLM turn.  This is fine:
 //   binding a TCP socket is ~0.1ms, and each turn takes seconds.
@@ -127,7 +129,31 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+
+/// Guard handle for a running [`McpHttpServer`] task.
+///
+/// Unlike a bare `tokio::task::JoinHandle` (whose `Drop` detaches the task and
+/// leaves the listener running until process exit), dropping `McpServerHandle`
+/// aborts the accept loop task, which drops both the `TcpListener` and the
+/// `JoinSet` of active per-connection tasks.
+#[derive(Debug)]
+pub struct McpServerHandle {
+    handle: JoinHandle<()>,
+}
+
+impl McpServerHandle {
+    /// Explicitly abort the server task immediately.
+    pub fn abort(&self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for McpServerHandle {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
 
 use dyson_core::error::Result;
 
@@ -283,13 +309,13 @@ impl McpHttpServer {
     ///
     /// ## Returns
     ///
-    /// `(port, task_handle, bearer_token)` where:
+    /// `(port, server_handle, bearer_token)` where:
     /// - `port`: The OS-assigned port number.  Used to construct the MCP
     ///   config JSON passed to Claude Code via `--mcp-config`.
-    /// - `task_handle`: A `JoinHandle<()>` that owns the accept loop.
-    ///   Dropping or aborting this handle stops the server and frees the
-    ///   port.  The caller (ClaudeCodeClient) moves this into the stream
-    ///   closure so the server lives exactly as long as the LLM turn.
+    /// - `server_handle`: An [`McpServerHandle`] guard that aborts the accept
+    ///   loop (and its owned `JoinSet` of active connection tasks) on `Drop`,
+    ///   closing the listener and revoking the turn's server as soon as the
+    ///   stream is dropped.
     /// - `bearer_token`: The token that must be included in the
     ///   `Authorization: Bearer <token>` header of every request.
     ///
@@ -309,11 +335,10 @@ impl McpHttpServer {
     ///
     /// ## Connection handling
     ///
-    /// Uses hyper's HTTP/1.1 server with one-connection-per-task.  Each
-    /// connection uses `service_fn` to dispatch requests to
-    /// `handle_request()`.  Claude Code typically sends one request per
-    /// connection (MCP over HTTP uses request/response, not streaming).
-    pub async fn start(self: Arc<Self>) -> Result<(u16, JoinHandle<()>, String)> {
+    /// Uses hyper's HTTP/1.1 server with one-connection-per-task inside a
+    /// [`JoinSet`] owned by the accept loop task, so aborting the accept loop
+    /// tears down both the listener and any open keep-alive connections.
+    pub async fn start(self: Arc<Self>) -> Result<(u16, McpServerHandle, String)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         assert!(
@@ -327,14 +352,20 @@ impl McpHttpServer {
         let server = Arc::clone(&self);
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
         let handle = tokio::spawn(async move {
+            let mut connections: JoinSet<()> = JoinSet::new();
             loop {
-                // Accept a new TCP connection.
-                let (stream, _addr) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "MCP server accept error");
-                        continue;
-                    }
+                // Accept a new TCP connection while reaping finished
+                // connection tasks so the JoinSet stays bounded.
+                let (stream, _addr) = tokio::select! {
+                    biased;
+                    Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+                    accepted = listener.accept() => match accepted {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "MCP server accept error");
+                            continue;
+                        }
+                    },
                 };
 
                 // Enforce connection limit via semaphore.
@@ -346,9 +377,10 @@ impl McpHttpServer {
                     }
                 };
 
-                // Spawn a task per connection for concurrency.
+                // Spawn a task per connection owned by `connections`, so
+                // dropping/aborting the accept loop aborts open connections too.
                 let server = Arc::clone(&server);
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let _permit = permit;
                     let io = TokioIo::new(stream);
                     let service = service_fn(move |req| {
@@ -377,7 +409,7 @@ impl McpHttpServer {
         });
 
         let token = self.bearer_token.clone();
-        Ok((port, handle, token))
+        Ok((port, McpServerHandle { handle }, token))
     }
 
     async fn authorize_http_request(

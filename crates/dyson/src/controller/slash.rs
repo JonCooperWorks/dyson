@@ -292,7 +292,7 @@ fn build_direct_agent_for_skill(
 
     let workspace: crate::workspace::WorkspaceHandle = Arc::new(RwLock::new(workspace));
     let sandbox =
-        crate::sandbox::create_sandbox(&settings.sandbox, settings.sandbox_bypass.clone());
+        crate::sandbox::create_sandbox(&settings.sandbox, settings.sandbox_bypass.clone())?;
     let client = RateLimitedHandle::unlimited(Box::new(DirectSlashLlm) as Box<dyn LlmClient>);
     let agent = crate::agent::Agent::builder(client, sandbox)
         .skills(vec![Box::new(skill)])

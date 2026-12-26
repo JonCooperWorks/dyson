@@ -82,7 +82,7 @@ pub async fn build_agent_with_cyber(
     };
 
     let (skills, sandbox) =
-        build_skills_and_sandbox(settings, &workspace, workspace_root, registry).await;
+        build_skills_and_sandbox(settings, &workspace, workspace_root, registry).await?;
 
     let mut builder = crate::agent::Agent::builder(client, sandbox)
         .skills(skills)
@@ -113,12 +113,12 @@ async fn build_skills_and_sandbox(
     workspace: &crate::workspace::WorkspaceHandle,
     workspace_root: std::path::PathBuf,
     registry: &ClientRegistry,
-) -> (
+) -> dyson_core::error::Result<(
     Vec<Box<dyn crate::skill::Skill>>,
     std::sync::Arc<dyn crate::sandbox::Sandbox>,
-) {
+)> {
     let base_sandbox =
-        crate::sandbox::create_sandbox(&settings.sandbox, settings.sandbox_bypass.clone());
+        crate::sandbox::create_sandbox(&settings.sandbox, settings.sandbox_bypass.clone())?;
 
     if settings.cyber.enabled {
         let (skills, remote_http_mcp_tools) = {
@@ -142,7 +142,7 @@ async fn build_skills_and_sandbox(
                 workspace_root,
                 remote_http_mcp_tools,
             ));
-        (skills, cyber_sandbox)
+        Ok((skills, cyber_sandbox))
     } else {
         let skills = {
             let ws = workspace.read().await;
@@ -155,7 +155,7 @@ async fn build_skills_and_sandbox(
             )
             .await
         };
-        (skills, base_sandbox)
+        Ok((skills, base_sandbox))
     }
 }
 
@@ -281,8 +281,12 @@ fn build_public_agent(
     let workspace: crate::workspace::WorkspaceHandle =
         std::sync::Arc::new(tokio::sync::RwLock::new(workspace));
 
-    // SECURITY: Always None — public agent sandbox is never disabled.
-    let sandbox = crate::sandbox::create_sandbox(&settings.sandbox, None);
+    // SECURITY: Public agents never enable sandbox_bypass. Their toolset is
+    // strictly limited to workspace, memory_search, web_fetch, and web_search
+    // (no shell or host-filesystem tools), so the policy-only sandbox (+ Cedar
+    // when configured) enforces every boundary without requiring bwrap/container
+    // on PATH (which managed Swarm images omit).
+    let sandbox = crate::sandbox::create_public_sandbox(&settings.sandbox)?;
 
     crate::agent::Agent::builder(client, sandbox)
         .skills(skills)
@@ -290,4 +294,67 @@ fn build_public_agent(
         .workspace(workspace)
         .nudge_interval(nudge_interval)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Settings, WorkspaceConfig};
+    use crate::sandbox::SandboxBypassGuard;
+    use crate::sandbox::SandboxDecision;
+
+    #[tokio::test]
+    async fn build_public_agent_succeeds_without_os_sandbox_backend_and_keeps_policy_sandbox() {
+        // Regression for security review finding #19: building a public agent
+        // (e.g. triggered by a Telegram group mention on a managed Swarm pod
+        // that has no bwrap/container installed) must succeed using
+        // PolicySandbox instead of terminating the process, and must NOT carry
+        // over `settings.sandbox_bypass`.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let settings = Settings {
+            workspace: WorkspaceConfig {
+                backend: "filesystem".into(),
+                connection_string: ws_dir.to_string_lossy().into_owned().into(),
+                ..Default::default()
+            },
+            sandbox_bypass: Some(SandboxBypassGuard::for_test()),
+            ..Default::default()
+        };
+
+        let registry = ClientRegistry::new(&settings, None);
+        let client = registry.get_default();
+        let agent = build_agent(
+            &settings,
+            None,
+            AgentMode::Public,
+            client,
+            &registry,
+            Some("tg-group-42"),
+        )
+        .await
+        .expect("public agent build must not require bwrap/container");
+
+        assert!(
+            agent.sandbox().sandbox_bypass().is_none(),
+            "public agent must never inherit sandbox_bypass"
+        );
+        // Only public tools (+ task/human_input runtime tools) are registered; no bash/file tools.
+        assert!(!agent.has_tool("bash"));
+        assert!(!agent.has_tool("read_file"));
+        assert!(!agent.has_tool("write_file"));
+        assert!(agent.has_tool("workspace"));
+        assert!(agent.has_tool("web_fetch"));
+
+        // PolicySandbox is active on the returned agent.
+        let ctx = crate::tool::ToolContext::new(ws_dir);
+        let dec = agent
+            .sandbox()
+            .check("bash", &serde_json::json!({"command": "id"}), &ctx)
+            .await
+            .unwrap();
+        assert!(matches!(dec, SandboxDecision::Deny { .. }), "{dec:?}");
+    }
 }

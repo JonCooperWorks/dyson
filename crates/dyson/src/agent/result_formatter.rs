@@ -337,7 +337,7 @@ pub(super) fn floor_char_boundary(s: &str, index: usize) -> usize {
 
 /// Return a str slice of at most `max_bytes` bytes, rounded down to a
 /// char boundary.  Used for log previews where panicking is unacceptable.
-pub(super) fn preview(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn preview(s: &str, max_bytes: usize) -> &str {
     &s[..floor_char_boundary(s, max_bytes)]
 }
 

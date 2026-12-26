@@ -330,22 +330,33 @@ pub fn strip_bot_mention(text: &str, bot_username: &str) -> String {
     }
 
     // Regular messages: strip @botname (case-insensitive, word-boundary aware).
+    // Search `text` directly with ASCII case-insensitive matching at valid
+    // UTF-8 boundaries instead of indexing `text` with offsets from
+    // `text.to_lowercase()`, because lowercasing certain Unicode characters
+    // (such as U+0130 `İ`, 2 bytes → `i\u{307}`, 3 bytes) shifts byte offsets
+    // and can slice inside a multi-byte character.
     if !bot_username.is_empty() {
         let target = format!("@{bot_username}");
-        let lower = text.to_lowercase();
-        if let Some(pos) = lower.find(&target) {
-            let after = pos + target.len();
-            let at_boundary = after >= lower.len()
-                || !lower.as_bytes()[after].is_ascii_alphanumeric()
-                    && lower.as_bytes()[after] != b'_';
-            if at_boundary {
-                let mut result = String::with_capacity(text.len());
-                result.push_str(&text[..pos]);
-                if after < text.len() {
-                    result.push_str(&text[after..]);
-                }
-                return result.trim().to_string();
+        let target_bytes = target.as_bytes();
+        let text_bytes = text.as_bytes();
+        if let Some(pos) = text.char_indices().find_map(|(idx, _)| {
+            let end = idx.checked_add(target_bytes.len())?;
+            if end <= text_bytes.len()
+                && text.is_char_boundary(end)
+                && text_bytes[idx..end].eq_ignore_ascii_case(target_bytes)
+            {
+                let at_boundary = end >= text_bytes.len()
+                    || (!text_bytes[end].is_ascii_alphanumeric() && text_bytes[end] != b'_');
+                at_boundary.then_some(idx)
+            } else {
+                None
             }
+        }) {
+            let after = pos + target_bytes.len();
+            let mut result = String::with_capacity(text.len());
+            result.push_str(&text[..pos]);
+            result.push_str(&text[after..]);
+            return result.trim().to_string();
         }
     }
 
@@ -658,6 +669,25 @@ mod tests {
     #[test]
     fn strip_bot_mention_no_username() {
         assert_eq!(strip_bot_mention("@dysonbot hello", ""), "@dysonbot hello");
+    }
+
+    #[test]
+    fn strip_bot_mention_unicode_case_expansion_does_not_panic() {
+        // U+0130 (İ) is 2 UTF-8 bytes, but its Unicode lowercase is 3 bytes
+        // (`i\u{307}`). Reusing offsets from `to_lowercase()` panics when the
+        // shifted offset lands inside the trailing 3-byte `€` (U+20AC).
+        assert_eq!(
+            strip_bot_mention("\u{0130}@dysonbot\u{20ac}", "dysonbot"),
+            "\u{0130}\u{20ac}"
+        );
+        assert_eq!(
+            strip_bot_mention("\u{0130} @DysonBot \u{20ac}", "dysonbot"),
+            "\u{0130}  \u{20ac}"
+        );
+        assert_eq!(
+            strip_bot_mention("\u{0130}@dysonbot_other @dysonbot hi", "dysonbot"),
+            "\u{0130}@dysonbot_other  hi"
+        );
     }
 
     #[test]

@@ -23,21 +23,30 @@ use dyson_ast::{LanguageConfig, MAX_FILES};
 /// List definitions in the given path (file or directory).
 ///
 /// Returns a JSON object with a `definitions` array.
-pub fn list_definitions(resolved_path: &Path, working_dir: &Path) -> Result<ToolOutput> {
+pub fn list_definitions(
+    resolved_path: &Path,
+    working_dir: &Path,
+    confined: bool,
+) -> Result<ToolOutput> {
     let working_dir_canon = crate::tool::canonical_or_self(working_dir);
 
     let mut all_defs: Vec<serde_json::Value> = Vec::new();
     let mut files_scanned = 0usize;
 
     if resolved_path.is_file() {
-        process_file(resolved_path, &working_dir_canon, &mut all_defs)?;
+        if !confined || super::verify_confined_file(resolved_path, &working_dir_canon).is_some() {
+            process_file(resolved_path, &working_dir_canon, &mut all_defs)?;
+        }
     } else if resolved_path.is_dir() {
         for entry in dyson_ast::walk_dir(resolved_path).flatten() {
             if files_scanned >= MAX_FILES {
                 break;
             }
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
             let path = entry.path();
-            if !path.is_file() {
+            if confined && super::verify_confined_file(path, &working_dir_canon).is_none() {
                 continue;
             }
             if process_file(path, &working_dir_canon, &mut all_defs)? {
@@ -146,7 +155,7 @@ mod tests {
         )
         .unwrap();
 
-        let output = list_definitions(&tmp.path().join("app.py"), tmp.path()).unwrap();
+        let output = list_definitions(&tmp.path().join("app.py"), tmp.path(), true).unwrap();
         assert!(!output.is_error, "error: {}", output.content);
 
         let json: serde_json::Value = serde_json::from_str(&output.content).unwrap();
@@ -169,7 +178,7 @@ mod tests {
         std::fs::write(tmp.path().join("a.rs"), "fn foo() {}\nstruct Bar;\n").unwrap();
         std::fs::write(tmp.path().join("b.rs"), "fn baz() {}\n").unwrap();
 
-        let output = list_definitions(tmp.path(), tmp.path()).unwrap();
+        let output = list_definitions(tmp.path(), tmp.path(), true).unwrap();
         assert!(!output.is_error, "error: {}", output.content);
 
         let json: serde_json::Value = serde_json::from_str(&output.content).unwrap();
@@ -192,7 +201,7 @@ mod tests {
         .unwrap();
         std::fs::write(tmp.path().join("config.yaml"), "name: thing\nversion: 1\n").unwrap();
 
-        let output = list_definitions(tmp.path(), tmp.path()).unwrap();
+        let output = list_definitions(tmp.path(), tmp.path(), true).unwrap();
         assert!(!output.is_error, "error: {}", output.content);
 
         let json: serde_json::Value = serde_json::from_str(&output.content).unwrap();
@@ -200,5 +209,27 @@ mod tests {
         // Only the .rs file contributes definitions.
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0]["name"], "foo");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_definitions_skips_file_symlinks_outside_working_dir() {
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_rs = outside.path().join("secret.rs");
+        std::fs::write(&outside_rs, "fn leaked_def() {}\n").unwrap();
+        std::fs::write(work.path().join("inside.rs"), "fn safe_def() {}\n").unwrap();
+        std::os::unix::fs::symlink(&outside_rs, work.path().join("link.rs")).unwrap();
+
+        let output = list_definitions(work.path(), work.path(), true).unwrap();
+        assert!(!output.is_error, "error: {}", output.content);
+        let json: serde_json::Value = serde_json::from_str(&output.content).unwrap();
+        let names: Vec<&str> = json["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["safe_def"]);
     }
 }

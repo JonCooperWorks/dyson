@@ -32,6 +32,7 @@ pub fn find_replace(
     replacement: &str,
     use_regex: bool,
     dry_run: bool,
+    confined: bool,
 ) -> Result<ToolOutput> {
     let compiled = if use_regex {
         match crate::util::bounded_regex(pattern, false) {
@@ -52,23 +53,26 @@ pub fn find_replace(
     let mut skipped_binary = 0usize;
 
     if resolved_path.is_file() {
-        match process_file(
-            resolved_path,
-            &working_dir_canon,
-            pattern,
-            replacement,
-            compiled.as_ref(),
-            dry_run,
-        ) {
-            FileResult::Modified { rel, count } => {
-                total += count;
-                edits.push((rel, count));
-            }
-            FileResult::NoMatch => {}
-            FileResult::SkippedLarge => skipped_large += 1,
-            FileResult::SkippedBinary => skipped_binary += 1,
-            FileResult::WriteFailed { rel } => {
-                edits.push((format!("{rel} (write failed)"), 0));
+        if !confined || super::verify_confined_file(resolved_path, &working_dir_canon).is_some() {
+            match process_file(
+                resolved_path,
+                &working_dir_canon,
+                pattern,
+                replacement,
+                compiled.as_ref(),
+                dry_run,
+                confined,
+            ) {
+                FileResult::Modified { rel, count } => {
+                    total += count;
+                    edits.push((rel, count));
+                }
+                FileResult::NoMatch => {}
+                FileResult::SkippedLarge => skipped_large += 1,
+                FileResult::SkippedBinary => skipped_binary += 1,
+                FileResult::WriteFailed { rel } => {
+                    edits.push((format!("{rel} (write failed)"), 0));
+                }
             }
         }
     } else if resolved_path.is_dir() {
@@ -76,8 +80,11 @@ pub fn find_replace(
             if edits.len() >= MAX_FILES {
                 break;
             }
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
             let path = entry.path();
-            if !path.is_file() {
+            if confined && super::verify_confined_file(path, &working_dir_canon).is_none() {
                 continue;
             }
             match process_file(
@@ -87,6 +94,7 @@ pub fn find_replace(
                 replacement,
                 compiled.as_ref(),
                 dry_run,
+                confined,
             ) {
                 FileResult::Modified { rel, count } => {
                     total += count;
@@ -137,6 +145,7 @@ fn process_file(
     replacement: &str,
     compiled: Option<&Regex>,
     dry_run: bool,
+    confined: bool,
 ) -> FileResult {
     let metadata = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -170,8 +179,18 @@ fn process_file(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| path.to_string_lossy().to_string());
 
-    if !dry_run && std::fs::write(path, &new_content).is_err() {
-        return FileResult::WriteFailed { rel };
+    if !dry_run {
+        let write_target = if confined {
+            match super::verify_confined_file(path, working_dir_canon) {
+                Some(canon) => canon,
+                None => return FileResult::WriteFailed { rel },
+            }
+        } else {
+            path.to_path_buf()
+        };
+        if std::fs::write(&write_target, &new_content).is_err() {
+            return FileResult::WriteFailed { rel };
+        }
     }
 
     FileResult::Modified { rel, count }
@@ -213,7 +232,8 @@ mod tests {
         use_regex: bool,
         dry_run: bool,
     ) -> serde_json::Value {
-        let output = find_replace(path, wd, pattern, replacement, use_regex, dry_run).unwrap();
+        let output =
+            find_replace(path, wd, pattern, replacement, use_regex, dry_run, true).unwrap();
         assert!(!output.is_error, "error: {}", output.content);
         serde_json::from_str(&output.content).unwrap()
     }
@@ -320,7 +340,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("a.rs"), "fn foo() {}\n").unwrap();
 
-        let output = find_replace(tmp.path(), tmp.path(), "(unclosed", "x", true, false).unwrap();
+        let output =
+            find_replace(tmp.path(), tmp.path(), "(unclosed", "x", true, false, true).unwrap();
         assert!(output.is_error);
         assert!(output.content.contains("invalid regex"));
     }
@@ -345,5 +366,25 @@ mod tests {
         assert!(a.contains("https://example.com"));
         let b = std::fs::read_to_string(tmp.path().join("b.md")).unwrap();
         assert!(b.contains("https://example.com"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_replace_does_not_follow_file_symlink_outside_working_dir() {
+        // Regression for security review finding #62.
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.txt");
+        std::fs::write(&outside_file, "secret a value\n").unwrap();
+        std::fs::write(work.path().join("inside.txt"), "local a value\n").unwrap();
+        std::os::unix::fs::symlink(&outside_file, work.path().join("link.txt")).unwrap();
+
+        let json = run(work.path(), work.path(), "a", "b", false, false);
+        assert_eq!(json["files_modified"], 1);
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "secret a value\n",
+            "outside symlink target must remain untouched"
+        );
     }
 }

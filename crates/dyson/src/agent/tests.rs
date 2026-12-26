@@ -3345,3 +3345,20 @@ async fn model_tool_calls_are_refused_while_tools_are_disabled() {
     let (_, is_error) = tool_result_for(&agent, "call_u1");
     assert!(is_error);
 }
+
+#[tokio::test]
+async fn run_handles_multibyte_char_straddling_byte_200() {
+    // Regression for security review finding #17: 199 ASCII bytes followed by a
+    // 3-byte UTF-8 character (€) places byte 200 inside the character.
+    let prompt = format!("{}\u{20ac}", "a".repeat(199));
+    assert!(!prompt.is_char_boundary(200));
+
+    let settings = AgentSettings {
+        api_key: "test".into(),
+        ..Default::default()
+    };
+    let mut agent = test_agent(MockLlm::new(vec![text_response("ok")]), &settings);
+    let mut output = RecordingOutput::new();
+    let reply = agent.run(&prompt, &mut output).await.unwrap();
+    assert_eq!(reply, "ok");
+}

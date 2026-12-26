@@ -387,10 +387,10 @@ fn split_malformed_frontmatter(after_open: &str) -> (String, String) {
     let mut description = String::new();
     let mut fm_end = 0;
 
-    for line in after_open.lines() {
+    for line in after_open.split_inclusive('\n') {
         let t = line.trim();
         if t.is_empty() {
-            fm_end += line.len() + 1;
+            fm_end += line.len();
             break;
         }
         // A frontmatter line looks like `key: value` where the key is a
@@ -404,15 +404,18 @@ fn split_malformed_frontmatter(after_open: &str) -> (String, String) {
             if key == "description" {
                 description = value.trim().to_string();
             }
-            fm_end += line.len() + 1;
+            fm_end += line.len();
         } else {
             // Not a key: value line — start of body.
             break;
         }
     }
 
-    let fm_end = fm_end.min(after_open.len());
-    let body = after_open[fm_end..].trim().to_string();
+    let body = after_open
+        .get(fm_end..)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     (description, body)
 }
 
@@ -422,30 +425,34 @@ fn split_malformed_frontmatter(after_open: &str) -> (String, String) {
 /// blank line is the body.  If there's no blank line, body is empty
 /// (caller should treat entire content as body).
 fn split_plain_content(content: &str) -> (String, String) {
-    let mut lines = content.lines();
-    let first_line = match lines.next() {
-        Some(l) => l.trim().to_string(),
+    let mut lines = content.split_inclusive('\n');
+    let first_raw = match lines.next() {
+        Some(l) => l,
         None => return (String::new(), String::new()),
     };
+    let first_line = first_raw.trim().to_string();
 
-    // Find the first blank line.
-    let mut rest_start = first_line.len() + 1; // +1 for newline
+    // Find the first blank line, tracking exact raw byte offsets (preserving
+    // CRLF endings and any leading/trailing whitespace on the first line).
+    let mut rest_start = first_raw.len();
     let mut found_blank = false;
     for line in lines {
+        rest_start += line.len();
         if line.trim().is_empty() {
-            rest_start += line.len() + 1;
             found_blank = true;
             break;
         }
-        rest_start += line.len() + 1;
     }
 
     if !found_blank {
         return (first_line, String::new());
     }
 
-    let rest_start = rest_start.min(content.len());
-    let body = content[rest_start..].trim().to_string();
+    let body = content
+        .get(rest_start..)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     (first_line, body)
 }
 

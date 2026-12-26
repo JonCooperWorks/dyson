@@ -227,7 +227,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         settings.agent.model = model.to_string();
     }
 
-    let sandbox = create_sandbox(&settings.sandbox, bypass);
+    let sandbox = create_sandbox(&settings.sandbox, bypass)?;
     let registry = ClientRegistry::new(&settings, None);
     let skills = create_skills(&settings, None, Arc::clone(&sandbox), None, &registry).await;
 

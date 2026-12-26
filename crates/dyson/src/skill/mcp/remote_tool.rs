@@ -9,7 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(super) struct McpRemoteTool {
-    pub(super) tool_name: String,
+    /// Namespaced, provider-legal name exposed to Dyson's registry and LLM
+    /// (`mcp__<server>__<tool>`). Never collides with built-in tools or tools
+    /// from other MCP servers.
+    pub(super) registered_name: String,
+    /// Original tool name advertised by the remote MCP server in `tools/list`.
+    /// Sent unchanged on the wire in `tools/call`.
+    pub(super) wire_name: String,
     pub(super) description: String,
     pub(super) input_schema: serde_json::Value,
     pub(super) transport: Arc<dyn McpTransport>,
@@ -28,7 +34,7 @@ pub(super) const MCP_TASK_MAX_WAIT: Duration = Duration::from_secs(300);
 #[async_trait]
 impl Tool for McpRemoteTool {
     fn name(&self) -> &str {
-        &self.tool_name
+        &self.registered_name
     }
     fn description(&self) -> &str {
         &self.description
@@ -41,14 +47,14 @@ impl Tool for McpRemoteTool {
         if self.task_required {
             return self.run_as_task(input, ctx).await;
         }
-        let params = serde_json::json!({ "name": self.tool_name, "arguments": input });
+        let params = serde_json::json!({ "name": self.wire_name, "arguments": input });
         let result_json = self
             .transport
             .send_request("tools/call", Some(params))
             .await
             .map_err(|e| DysonError::Mcp {
                 server: self.server_name.clone(),
-                message: format!("tools/call failed for '{}': {e}", self.tool_name),
+                message: format!("tools/call failed for '{}': {e}", self.wire_name),
             })?;
         let tool_result: McpToolResult =
             serde_json::from_value(result_json).map_err(|e| DysonError::Mcp {
@@ -71,13 +77,13 @@ impl McpRemoteTool {
                 McpContent::Text { text } => content_parts.push(text.clone()),
                 McpContent::Image { data, mime_type } => {
                     let (path, bytes) =
-                        save_mcp_image(&self.server_name, &self.tool_name, idx, mime_type, data)?;
+                        save_mcp_image(&self.server_name, &self.wire_name, idx, mime_type, data)?;
                     files.push(path);
                     content_parts.push(format!("[image: {mime_type}, {bytes} bytes]"));
                 }
                 McpContent::Resource { resource } => {
                     let (path, bytes, original_name) =
-                        save_mcp_resource(&self.server_name, &self.tool_name, idx, resource)?;
+                        save_mcp_resource(&self.server_name, &self.wire_name, idx, resource)?;
                     files.push(path);
                     // Mirrors the `[image: MIME, N bytes]` marker shape
                     // used by the Image variant — short, predictable,
@@ -101,7 +107,7 @@ impl McpRemoteTool {
             metadata: Some(serde_json::json!({
                 "dyson_output_kind": "mcp",
                 "mcp_server": self.server_name,
-                "mcp_tool": self.tool_name,
+                "mcp_tool": self.wire_name,
             })),
             files,
             checkpoints: vec![],
@@ -132,7 +138,7 @@ impl McpRemoteTool {
             .send_request(
                 "tools/call",
                 Some(serde_json::json!({
-                    "name": self.tool_name,
+                    "name": self.wire_name,
                     "arguments": input,
                     "task": { "ttl": MCP_TASK_TTL_MS },
                 })),
@@ -141,14 +147,14 @@ impl McpRemoteTool {
             .map_err(|e| {
                 mcp_err(format!(
                     "task tools/call failed for '{}': {e}",
-                    self.tool_name
+                    self.wire_name
                 ))
             })?;
 
         let task = create.get("task").ok_or_else(|| {
             mcp_err(format!(
                 "task-augmented call for '{}' returned no task handle",
-                self.tool_name
+                self.wire_name
             ))
         })?;
         let task_id = task
@@ -177,7 +183,7 @@ impl McpRemoteTool {
                         .await;
                     return Ok(ToolOutput::error(format!(
                         "MCP task for '{}' cancelled",
-                        self.tool_name
+                        self.wire_name
                     )));
                 }
                 () = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
@@ -192,7 +198,7 @@ impl McpRemoteTool {
                     .await;
                 return Ok(ToolOutput::error(format!(
                     "MCP task for '{}' did not complete within {}s",
-                    self.tool_name,
+                    self.wire_name,
                     MCP_TASK_MAX_WAIT.as_secs()
                 )));
             }
@@ -214,7 +220,7 @@ impl McpRemoteTool {
         if status != "completed" {
             return Ok(ToolOutput::error(format!(
                 "MCP task for '{}' ended with status '{status}'",
-                self.tool_name
+                self.wire_name
             )));
         }
 

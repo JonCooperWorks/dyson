@@ -46,6 +46,7 @@ pub fn rename_symbol(
     old_name: &str,
     new_name: &str,
     dry_run: bool,
+    confined: bool,
 ) -> Result<ToolOutput> {
     let working_dir_canon = crate::tool::canonical_or_self(working_dir);
 
@@ -53,13 +54,16 @@ pub fn rename_symbol(
     let mut total = 0usize;
 
     if resolved_path.is_file() {
-        if let Some((path, count, method)) = process_file(
-            resolved_path,
-            &working_dir_canon,
-            old_name,
-            new_name,
-            dry_run,
-        )? {
+        if (!confined || super::verify_confined_file(resolved_path, &working_dir_canon).is_some())
+            && let Some((path, count, method)) = process_file(
+                resolved_path,
+                &working_dir_canon,
+                old_name,
+                new_name,
+                dry_run,
+                confined,
+            )?
+        {
             total += count;
             files.push((path, count, method));
         }
@@ -68,13 +72,21 @@ pub fn rename_symbol(
             if files.len() >= MAX_FILES {
                 break;
             }
-            let path = entry.path();
-            if !path.is_file() {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
-            if let Some((rel, count, method)) =
-                process_file(path, &working_dir_canon, old_name, new_name, dry_run)?
-            {
+            let path = entry.path();
+            if confined && super::verify_confined_file(path, &working_dir_canon).is_none() {
+                continue;
+            }
+            if let Some((rel, count, method)) = process_file(
+                path,
+                &working_dir_canon,
+                old_name,
+                new_name,
+                dry_run,
+                confined,
+            )? {
                 total += count;
                 files.push((rel, count, method));
             }
@@ -113,6 +125,7 @@ fn process_file(
     old_name: &str,
     new_name: &str,
     dry_run: bool,
+    confined: bool,
 ) -> Result<Option<(String, usize, Method)>> {
     let ext = path.extension().and_then(|e| e.to_str());
     let ast_capable = ext
@@ -120,9 +133,14 @@ fn process_file(
         .is_some_and(|c| !c.identifier_types.is_empty());
 
     if ast_capable {
-        if let Some((rel, count)) =
-            process_file_ast(path, working_dir_canon, old_name, new_name, dry_run)?
-        {
+        if let Some((rel, count)) = process_file_ast(
+            path,
+            working_dir_canon,
+            old_name,
+            new_name,
+            dry_run,
+            confined,
+        )? {
             return Ok(Some((rel, count, Method::Ast)));
         }
         return Ok(None);
@@ -130,9 +148,14 @@ fn process_file(
 
     // Text fallback for unknown extensions and registered-but-identifier-less
     // grammars (e.g. JSON).
-    if let Some((rel, count)) =
-        process_file_text(path, working_dir_canon, old_name, new_name, dry_run)?
-    {
+    if let Some((rel, count)) = process_file_text(
+        path,
+        working_dir_canon,
+        old_name,
+        new_name,
+        dry_run,
+        confined,
+    )? {
         return Ok(Some((rel, count, Method::Text)));
     }
     Ok(None)
@@ -145,6 +168,7 @@ fn process_file_ast(
     old_name: &str,
     new_name: &str,
     dry_run: bool,
+    confined: bool,
 ) -> Result<Option<(String, usize)>> {
     let (config, parsed) = match dyson_ast::try_parse_file(path, working_dir_canon, true)? {
         Some(pair) => pair,
@@ -172,7 +196,20 @@ fn process_file_ast(
             result.replace_range(*start..*end, new_name);
         }
 
-        std::fs::write(path, &result).map_err(|e| {
+        let write_target = if confined {
+            super::verify_confined_file(path, working_dir_canon).ok_or_else(|| {
+                dyson_core::error::DysonError::tool(
+                    "bulk_edit",
+                    format!(
+                        "refusing to write outside working directory: {}",
+                        path.display()
+                    ),
+                )
+            })?
+        } else {
+            path.to_path_buf()
+        };
+        std::fs::write(&write_target, &result).map_err(|e| {
             dyson_core::error::DysonError::tool("bulk_edit", format!("write failed: {e}"))
         })?;
     }
@@ -187,6 +224,7 @@ fn process_file_text(
     old_name: &str,
     new_name: &str,
     dry_run: bool,
+    confined: bool,
 ) -> Result<Option<(String, usize)>> {
     let metadata = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -216,7 +254,20 @@ fn process_file_text(
         for (start, end) in matches.iter().rev() {
             result.replace_range(*start..*end, new_name);
         }
-        std::fs::write(path, &result).map_err(|e| {
+        let write_target = if confined {
+            super::verify_confined_file(path, working_dir_canon).ok_or_else(|| {
+                dyson_core::error::DysonError::tool(
+                    "bulk_edit",
+                    format!(
+                        "refusing to write outside working directory: {}",
+                        path.display()
+                    ),
+                )
+            })?
+        } else {
+            path.to_path_buf()
+        };
+        std::fs::write(&write_target, &result).map_err(|e| {
             dyson_core::error::DysonError::tool("bulk_edit", format!("write failed: {e}"))
         })?;
     }
@@ -233,7 +284,7 @@ mod tests {
     use super::*;
 
     fn run(path: &Path, wd: &Path, old: &str, new: &str, dry_run: bool) -> serde_json::Value {
-        let output = rename_symbol(path, wd, old, new, dry_run).unwrap();
+        let output = rename_symbol(path, wd, old, new, dry_run, true).unwrap();
         assert!(!output.is_error, "error: {}", output.content);
         serde_json::from_str(&output.content).unwrap()
     }
@@ -467,5 +518,33 @@ mod tests {
 
         let csv = std::fs::read_to_string(tmp.path().join("data.csv")).unwrap();
         assert!(csv.contains("renamed,value"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_does_not_follow_file_symlinks_outside_working_dir() {
+        // Regression for security review finding #62 (both AST and text paths).
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_rs = outside.path().join("outside.rs");
+        let outside_md = outside.path().join("outside.md");
+        std::fs::write(&outside_rs, "fn target() {}\n").unwrap();
+        std::fs::write(&outside_md, "Use target here.\n").unwrap();
+        std::fs::write(work.path().join("inside.rs"), "fn target() {}\n").unwrap();
+        std::os::unix::fs::symlink(&outside_rs, work.path().join("link.rs")).unwrap();
+        std::os::unix::fs::symlink(&outside_md, work.path().join("link.md")).unwrap();
+
+        let json = run(work.path(), work.path(), "target", "renamed", false);
+        assert_eq!(json["files_modified"], 1);
+        assert_eq!(
+            std::fs::read_to_string(&outside_rs).unwrap(),
+            "fn target() {}\n",
+            "outside .rs symlink target must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_md).unwrap(),
+            "Use target here.\n",
+            "outside .md symlink target must remain untouched"
+        );
     }
 }
