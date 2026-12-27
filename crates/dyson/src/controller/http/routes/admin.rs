@@ -759,6 +759,7 @@ fn preserve_runtime_only_settings(new_settings: &mut Settings, snapshot: &Settin
     // swarm instances will try to build an OS sandbox and exit because
     // bwrap is not installed in the image.
     new_settings.sandbox_bypass = snapshot.sandbox_bypass.clone();
+    crate::config::hot_reload::keep_restart_only_settings(new_settings, snapshot);
     // Cyber mode is boot-immutable: a reload can never disable cyber mode or
     // re-enable forbidden providers/controllers/local skills.
     if snapshot.cyber.enabled {

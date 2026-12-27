@@ -28,10 +28,13 @@ use crate::skill::Skill;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) async fn list_servers(state: &HttpState) -> Resp {
+    let running = state.settings_snapshot();
     let mut settings = state
         .config_path()
         .and_then(|path| crate::config::loader::load_settings(Some(path)).ok())
-        .unwrap_or_else(|| state.settings_snapshot());
+        .unwrap_or_else(|| running.clone());
+    // The probe below starts stdio servers.
+    crate::config::hot_reload::keep_restart_only_settings(&mut settings, &running);
     if state.cyber_enabled() {
         settings.cyber.enabled = true;
         crate::config::loader::enforce_cyber_settings(&mut settings);

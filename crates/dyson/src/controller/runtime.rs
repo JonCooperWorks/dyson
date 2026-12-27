@@ -189,7 +189,8 @@ pub async fn check_and_reload_agent(
         return ReloadOutcome::NoChange;
     }
 
-    if let Some(s) = new_settings {
+    if let Some(mut s) = new_settings {
+        crate::config::hot_reload::keep_restart_only_settings(&mut s, current_settings);
         *current_settings = s;
         current_settings.sandbox_bypass = original_sandbox_bypass.cloned();
     }

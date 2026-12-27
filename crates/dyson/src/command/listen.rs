@@ -164,6 +164,19 @@ pub async fn run(
     // policy) cannot be initialized, rather than deferring to the first chat.
     let _ = dyson::sandbox::create_sandbox(&settings.sandbox, settings.sandbox_bypass.clone())?;
 
+    if settings.sandbox_bypass.is_none()
+        && let Some(path) = config_path.as_deref()
+        && let Ok(cwd) = std::env::current_dir()
+        && is_under(path, &cwd)
+    {
+        tracing::warn!(
+            config = %path.display(),
+            working_dir = %cwd.display(),
+            "the config file is inside the working directory, which the agent's sandboxed tools \
+             can write; start Dyson from another directory so it cannot change its own settings"
+        );
+    }
+
     tracing::info!(
         model = settings.agent.model,
         provider = ?settings.agent.provider,
@@ -210,6 +223,14 @@ pub async fn run(
     Ok(())
 }
 
+/// Whether `path` lies in `dir`, symlinks resolved.
+fn is_under(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    match (path.canonicalize(), dir.canonicalize()) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
+    }
+}
+
 /// Spawn the program-level hot-reload task.  One per process; reacts
 /// to `dyson.json` changes by:
 ///
@@ -234,7 +255,7 @@ fn spawn_program_hot_reload_task(
         tracing::debug!("no config path — program-level hot-reload disabled");
         return;
     }
-    let preserved_sandbox_bypass = settings.sandbox_bypass.clone();
+    let started_with = settings.clone();
     let preserved_cyber = settings.cyber.enabled;
     tokio::spawn(async move {
         loop {
@@ -242,7 +263,11 @@ fn spawn_program_hot_reload_task(
             match reloader.check().await {
                 Ok((true, Some(mut new_settings))) => {
                     // CLI-only capability, not in the JSON — preserve.
-                    new_settings.sandbox_bypass = preserved_sandbox_bypass.clone();
+                    new_settings.sandbox_bypass = started_with.sandbox_bypass.clone();
+                    dyson::config::hot_reload::keep_restart_only_settings(
+                        &mut new_settings,
+                        &started_with,
+                    );
                     if preserved_cyber {
                         new_settings.cyber.enabled = true;
                         dyson::config::loader::enforce_cyber_settings(&mut new_settings);

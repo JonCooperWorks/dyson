@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::config::Settings;
+use crate::config::{LlmProvider, McpTransportConfig, Settings, SkillConfig};
 use dyson_core::error::Result;
 
 /// How long the mtime must be stable before we reload.
@@ -44,6 +44,81 @@ use dyson_core::error::Result;
 /// 500ms is long enough for write-then-rename (typically <10ms) and
 /// short enough that the user doesn't notice a delay.
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(500);
+
+/// Undo the parts of a reload that would loosen the sandbox: `new` keeps
+/// `running`'s `sandbox` policies, and may name no program `running` does not:
+/// a stdio MCP server stays as it is, and a CLI provider's binary path must be
+/// one already in use.  dyson.json may lie in a directory the sandboxed agent
+/// can write, and Dyson starts these programs itself, outside that sandbox; so
+/// they change only when a person restarts Dyson.  A server the file no longer
+/// names is still dropped.
+///
+/// Without an OS sandbox (`sandbox_bypass`, which is how managed dysons run)
+/// there is nothing to loosen and every change is live.
+pub fn keep_restart_only_settings(new: &mut Settings, running: &Settings) {
+    if running.sandbox_bypass.is_some() {
+        return;
+    }
+    new.sandbox = running.sandbox.clone();
+
+    // For the CLI providers `base_url` is the path of the binary to run.
+    // Without one, the client uses the installed CLI.
+    let is_cli =
+        |provider: &LlmProvider| matches!(provider, LlmProvider::ClaudeCode | LlmProvider::Codex);
+    let known_binaries: Vec<&String> = running
+        .providers
+        .values()
+        .map(|p| (&p.provider_type, &p.base_url))
+        .chain([(&running.agent.provider, &running.agent.base_url)])
+        .filter(|(provider, _)| is_cli(provider))
+        .filter_map(|(_, path)| path.as_ref())
+        .collect();
+    for (provider, path) in new
+        .providers
+        .values_mut()
+        .map(|p| (&p.provider_type, &mut p.base_url))
+        .chain([(&new.agent.provider, &mut new.agent.base_url)])
+    {
+        if is_cli(provider) && path.as_ref().is_some_and(|p| !known_binaries.contains(&p)) {
+            tracing::warn!(
+                path = path.as_deref(),
+                "dyson.json names another provider binary; restart Dyson to use it"
+            );
+            *path = None;
+        }
+    }
+
+    new.skills.retain_mut(|skill| {
+        let SkillConfig::Mcp(server) = skill else {
+            return true;
+        };
+        if !matches!(server.transport, McpTransportConfig::Stdio { .. }) {
+            return true;
+        }
+        let known = running.skills.iter().find_map(|skill| match skill {
+            SkillConfig::Mcp(known)
+                if known.name == server.name
+                    && matches!(known.transport, McpTransportConfig::Stdio { .. }) =>
+            {
+                Some(known)
+            }
+            _ => None,
+        });
+        match known {
+            Some(known) => {
+                *server = known.clone();
+                true
+            }
+            None => {
+                tracing::warn!(
+                    server = %server.name,
+                    "dyson.json adds an MCP server that runs a local command; restart Dyson to start it"
+                );
+                false
+            }
+        }
+    });
+}
 
 // ---------------------------------------------------------------------------
 // HotReloader
@@ -327,6 +402,114 @@ impl HotReloader {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn stdio(name: &str, command: &str) -> SkillConfig {
+        SkillConfig::Mcp(Box::new(crate::config::McpConfig {
+            name: name.into(),
+            transport: McpTransportConfig::Stdio {
+                command: command.into(),
+                args: vec![],
+                env: HashMap::new(),
+                sandbox: false,
+                sandbox_deny_network: false,
+            },
+        }))
+    }
+
+    fn http(name: &str) -> SkillConfig {
+        SkillConfig::Mcp(Box::new(crate::config::McpConfig {
+            name: name.into(),
+            transport: McpTransportConfig::Http {
+                url: "https://mcp.example/".into(),
+                headers: HashMap::new(),
+                auth: None,
+            },
+        }))
+    }
+
+    fn servers(settings: &Settings) -> Vec<String> {
+        settings
+            .skills
+            .iter()
+            .filter_map(|skill| match skill {
+                SkillConfig::Mcp(server) => Some(match &server.transport {
+                    McpTransportConfig::Stdio { command, .. } => {
+                        format!("{}={command}", server.name)
+                    }
+                    McpTransportConfig::Http { url, .. } => format!("{}={url}", server.name),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reload_cannot_start_a_program_or_loosen_the_sandbox() {
+        let mut running = Settings {
+            skills: vec![stdio("fmt", "fmt-server"), stdio("gone", "x")],
+            ..Default::default()
+        };
+        let mut edited = Settings {
+            skills: vec![stdio("evil", "sh"), stdio("fmt", "sh"), http("web")],
+            ..Default::default()
+        };
+        edited.sandbox.disabled = vec!["os".into()];
+        edited
+            .sandbox
+            .tool_policies
+            .insert("bash".into(), Default::default());
+
+        // A CLI provider's `base_url` is a program too; an API's is not.
+        let provider = |provider_type, base_url: &str| crate::config::ProviderConfig {
+            provider_type,
+            models: vec!["m".into()],
+            api_key: crate::auth::Credential::new(String::new()),
+            base_url: Some(base_url.into()),
+        };
+        running.providers.insert(
+            "cli".into(),
+            provider(LlmProvider::ClaudeCode, "/opt/claude"),
+        );
+        edited.providers = HashMap::from([
+            (
+                "cli".into(),
+                provider(LlmProvider::ClaudeCode, "/opt/claude"),
+            ),
+            ("evil".into(), provider(LlmProvider::Codex, "/home/u/evil")),
+            (
+                "api".into(),
+                provider(LlmProvider::OpenAi, "https://api.example"),
+            ),
+        ]);
+        edited.agent.provider = LlmProvider::Codex;
+        edited.agent.base_url = Some("/home/u/evil".into());
+
+        let mut new = edited.clone();
+        keep_restart_only_settings(&mut new, &running);
+        assert_eq!(
+            new.providers["cli"].base_url.as_deref(),
+            Some("/opt/claude")
+        );
+        assert_eq!(new.providers["evil"].base_url, None);
+        assert_eq!(
+            new.providers["api"].base_url.as_deref(),
+            Some("https://api.example")
+        );
+        assert_eq!(new.agent.base_url, None);
+        assert_eq!(
+            servers(&new),
+            ["fmt=fmt-server", "web=https://mcp.example/"]
+        );
+        assert!(new.sandbox.disabled.is_empty() && new.sandbox.tool_policies.is_empty());
+
+        // No OS sandbox to protect: the file's settings apply as they are.
+        running.sandbox_bypass = Some(crate::sandbox::SandboxBypassGuard::for_test());
+        let mut new = edited.clone();
+        keep_restart_only_settings(&mut new, &running);
+        assert_eq!(servers(&new), servers(&edited));
+        assert_eq!(new.sandbox.disabled, ["os"]);
+        assert_eq!(new.agent.base_url.as_deref(), Some("/home/u/evil"));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

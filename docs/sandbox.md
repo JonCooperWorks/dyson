@@ -373,6 +373,7 @@ Cedar layer still applies.
 - **`process_exec: Deny` is weak** — `--unshare-pid` hides host PIDs but doesn't block `fork`/`execve`. True prevention needs seccomp-bpf.
 - **System dirs always readable (Linux)** — `/etc`, `/usr`, `/bin` are mounted for bash to function. Protects user data, not system files.
 - **MCP servers are opt-in sandboxed** — stdio MCP servers run as normal child processes unless their config sets `sandbox: true`. The default tool-call sandbox only gates whether the agent can *invoke* them.
+- **Some config changes need a restart** — while the sandbox is on, a hot reload keeps the running `sandbox` settings and never starts a new or changed stdio MCP server or provider binary, because `dyson.json` may be writable by a sandboxed tool. Keep the config file out of the directory Dyson works in; `dyson init --daemonize` uses `~/.dyson/work`.
 - **Apple Containers require Apple Silicon** — the `container` CLI uses the Apple Virtualization framework, which is only available on ARM Macs.
 - **No syscall filtering** — without seccomp-bpf, arbitrary syscalls are possible. Run Dyson in a container for defense in depth.
 

@@ -50,6 +50,11 @@ loader fallback for callers that invoke `load_settings(None)` directly.
 The built-in defaults do not select a billable model. A usable interactive or
 one-shot config must resolve an active provider with at least one model.
 
+A running Dyson picks up edits to the file, with one exception: while the OS
+sandbox is on, changes to `sandbox` and new or changed stdio MCP servers and
+`claude-code`/`codex` binary paths wait for a restart. `dyson init --daemonize` runs the service in `~/.dyson/work`, so
+sandboxed tools cannot write the config file.
+
 ## Schema Version
 
 Every config file must carry `"config_version": 3`. A file with any other

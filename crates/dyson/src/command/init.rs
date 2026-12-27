@@ -12,6 +12,7 @@
 //   ~/.dyson/
 //     dyson.json           — main config file
 //     bin/dyson            — installed binary copy
+//     work/                — the service's working directory (--daemonize)
 //     workspace/
 //       SOUL.md            — personality
 //       IDENTITY.md        — who the agent is
@@ -239,35 +240,26 @@ fn install_systemd_service(
             .map(|kv| format!("Environment={kv}\n"))
             .collect();
 
-        // Build the service unit file.
-        //
-        // We capture the current PATH so that binaries like `claude` (installed
-        // via npm into ~/.local/bin or ~/.nvm/...) are found in the service
-        // environment.  Without this, systemd's minimal PATH won't include
-        // npm global directories and claude-code provider will fail to spawn.
-        //
-        // The user and system units differ only by the `User=` line and the
-        // `WantedBy=` target, so one builder covers both.
+        // The agent's sandboxed tools may write the service's working
+        // directory, so it is one of its own: never $HOME, which holds
+        // dyson.json, this binary and the user's keys.
+        let work_dir = base.join("work");
+        std::fs::create_dir_all(&work_dir)?;
+
+        let exec_start = format!(
+            "{} listen --config {}{extra_listen_args}",
+            dyson_bin.display(),
+            config_path.display()
+        );
         let build_unit = |user_line: &str, wanted_by: &str| {
-            format!(
-                "[Unit]\n\
-                 Description=Dyson AI Agent\n\
-                 After=network.target\n\
-                 \n\
-                 [Service]\n\
-                 Type=simple\n\
-                 {user_line}ExecStart={dyson_bin} listen --config {config_path}{extra_listen_args}\n\
-                 Restart=on-failure\n\
-                 RestartSec=5\n\
-                 WorkingDirectory={home}\n\
-                 Environment=HOME={home}\n\
-                 Environment=PATH={path}\n\
-                 {extra_env}\
-                 \n\
-                 [Install]\n\
-                 WantedBy={wanted_by}\n",
-                dyson_bin = dyson_bin.display(),
-                config_path = config_path.display(),
+            service_unit(
+                user_line,
+                wanted_by,
+                &exec_start,
+                &work_dir,
+                &home,
+                &path,
+                &extra_env,
             )
         };
 
@@ -336,6 +328,46 @@ fn install_systemd_service(
     }
 }
 
+/// The systemd unit file.
+///
+/// We capture the current PATH so that binaries like `claude` (installed via
+/// npm into ~/.local/bin or ~/.nvm/...) are found in the service environment.
+/// Without this, systemd's minimal PATH won't include npm global directories
+/// and claude-code provider will fail to spawn.
+///
+/// The user and system units differ only by the `User=` line and the
+/// `WantedBy=` target, so one builder covers both.
+#[cfg(any(target_os = "linux", test))]
+fn service_unit(
+    user_line: &str,
+    wanted_by: &str,
+    exec_start: &str,
+    work_dir: &Path,
+    home: &str,
+    path: &str,
+    extra_env: &str,
+) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Dyson AI Agent\n\
+         After=network.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         {user_line}ExecStart={exec_start}\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         WorkingDirectory={work_dir}\n\
+         Environment=HOME={home}\n\
+         Environment=PATH={path}\n\
+         {extra_env}\
+         \n\
+         [Install]\n\
+         WantedBy={wanted_by}\n",
+        work_dir = work_dir.display(),
+    )
+}
+
 /// Run the `daemon-reload` → `enable dyson` → `start dyson` systemctl steps,
 /// prefixing each invocation with `program` + `prefix_args` (e.g.
 /// `systemctl --user …` for the user service, `sudo systemctl …` for the
@@ -368,6 +400,22 @@ fn run_systemctl(program: &str, prefix_args: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_service_does_not_work_in_the_home_directory() {
+        let unit = service_unit(
+            "",
+            "default.target",
+            "/home/u/.dyson/bin/dyson listen --config /home/u/.dyson/dyson.json",
+            Path::new("/home/u/.dyson/work"),
+            "/home/u",
+            "/usr/bin",
+            "Environment=A=b\n",
+        );
+        assert!(unit.contains("\nWorkingDirectory=/home/u/.dyson/work\n"));
+        assert!(unit.contains("\nEnvironment=HOME=/home/u\n"));
+        assert!(unit.contains("\nEnvironment=A=b\n\n[Install]\n"));
+    }
 
     #[test]
     fn default_config_is_current_shape_and_loads() {
