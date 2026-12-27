@@ -79,7 +79,10 @@ fires first wins; the other becomes a no-op.
 
 ## Token Persistence
 
-Stored at `~/.dyson/tokens/<server-name>.json` with `0o600` permissions.
+Stored at `~/.dyson/tokens/<server-name>-<hash>.json` with `0o600` permissions.
+The file records the MCP server URL the tokens were issued for (without query
+and fragment). If the server's `url` changes, the saved tokens are not sent to
+the new address; the flow runs again.
 Server names are sanitized to prevent path traversal. All in-memory token
 values use `Credential` (zeroize-on-drop).
 

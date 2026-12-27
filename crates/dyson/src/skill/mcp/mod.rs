@@ -570,7 +570,7 @@ impl Skill for McpSkill {
                 url,
                 auth: Some(oauth_config),
                 ..
-            } => match load_oauth_credential(&server_name).await? {
+            } => match load_oauth_credential(&server_name, &url).await? {
                 Some(auth) => Some(Arc::new(HttpTransport::new(&url, auth))),
                 None => {
                     let (auth_url, submit_tool) =

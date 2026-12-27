@@ -11,6 +11,8 @@ use std::time::Duration;
 /// callback task and the oauth_submit tool hold a reference.
 pub(super) struct OAuthPending {
     pub(super) server_name: String,
+    /// The MCP server's URL; the saved tokens are bound to it.
+    pub(super) server_url: String,
     pub(super) pkce_verifier: String,
     pub(super) redirect_uri: String,
     pub(super) token_endpoint: String,
@@ -46,6 +48,7 @@ impl OAuthPending {
 
         oauth::persist_tokens(
             &self.server_name,
+            &self.server_url,
             &tokens,
             &self.token_endpoint,
             &self.client_id,
@@ -203,6 +206,7 @@ pub(super) async fn start_oauth_flow(
 
     let pending = Arc::new(OAuthPending {
         server_name: server_name.to_string(),
+        server_url: url.to_string(),
         pkce_verifier: pkce.verifier,
         redirect_uri,
         token_endpoint: meta.token_endpoint,
@@ -237,8 +241,9 @@ pub(super) async fn start_oauth_flow(
 
 pub(super) async fn load_oauth_credential(
     server_name: &str,
+    server_url: &str,
 ) -> Result<Option<Box<dyn crate::auth::Auth>>> {
-    if let Some(cred) = oauth::load_tokens(server_name).await? {
+    if let Some(cred) = oauth::load_tokens(server_name, server_url).await? {
         if cred.refresh_token.is_some() || !cred.is_expired() {
             tracing::info!(server = server_name, "using persisted OAuth tokens");
             return Ok(Some(Box::new(oauth::OAuth::new(cred))));

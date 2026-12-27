@@ -431,6 +431,8 @@ fn escape_html(s: &str) -> String {
 
 #[derive(Serialize, Deserialize)]
 struct PersistedTokens {
+    /// The MCP server these tokens were issued for ([`token_binding`]).
+    server_url: String,
     access_token: String,
     refresh_token: Option<String>,
     expires_at_epoch: u64,
@@ -439,9 +441,25 @@ struct PersistedTokens {
     client_secret: Option<String>,
 }
 
-/// Persist tokens to `~/.dyson/tokens/<server>.json` (0o600 on Unix).
+/// The part of an MCP server's URL its tokens are bound to: everything but
+/// the query and fragment, which may carry secrets and do not name the server.
+fn token_binding(server_url: &str) -> String {
+    match reqwest::Url::parse(server_url) {
+        Ok(mut url) => {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => server_url.to_string(),
+    }
+}
+
+/// Persist tokens to `~/.dyson/tokens/<server>-<hash>.json` (0o600 on Unix),
+/// bound to `server_url`: a token issued for one server must never be sent
+/// to another that later takes its name.
 pub async fn persist_tokens(
     server_name: &str,
+    server_url: &str,
     response: &TokenResponse,
     token_url: &str,
     client_id: &str,
@@ -456,6 +474,7 @@ pub async fn persist_tokens(
         .as_secs();
 
     let data = serde_json::to_string_pretty(&PersistedTokens {
+        server_url: token_binding(server_url),
         access_token: response.access_token.clone(),
         refresh_token: response.refresh_token.clone(),
         expires_at_epoch,
@@ -471,7 +490,7 @@ pub async fn persist_tokens(
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await?;
     }
-    let path = dir.join(sanitize_filename(server_name));
+    let path = dir.join(token_filename(server_name));
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -491,9 +510,18 @@ pub async fn persist_tokens(
     Ok(())
 }
 
-/// Load persisted tokens. Returns `None` if no file exists.
-pub async fn load_tokens(server_name: &str) -> Result<Option<OAuthCredential>> {
-    let path = token_dir()?.join(sanitize_filename(server_name));
+/// Load the tokens persisted for `server_name` at `server_url`. Returns
+/// `None` if there are none, or if they were issued for another address.
+pub async fn load_tokens(server_name: &str, server_url: &str) -> Result<Option<OAuthCredential>> {
+    load_tokens_from(&token_dir()?, server_name, server_url).await
+}
+
+async fn load_tokens_from(
+    dir: &std::path::Path,
+    server_name: &str,
+    server_url: &str,
+) -> Result<Option<OAuthCredential>> {
+    let path = dir.join(token_filename(server_name));
     let data = match tokio::fs::read_to_string(&path).await {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -506,6 +534,13 @@ pub async fn load_tokens(server_name: &str) -> Result<Option<OAuthCredential>> {
             return Ok(None);
         }
     };
+    if p.server_url != token_binding(server_url) {
+        tracing::warn!(
+            server = server_name,
+            "saved tokens were issued for another URL — will re-auth"
+        );
+        return Ok(None);
+    }
     Ok(Some(OAuthCredential {
         access_token: Credential::new(p.access_token),
         refresh_token: p.refresh_token.map(Credential::new),
@@ -523,7 +558,11 @@ fn token_dir() -> Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(home).join(".dyson").join("tokens"))
 }
 
-fn sanitize_filename(name: &str) -> String {
+/// The token file for a server name. The hash keeps names that sanitise to
+/// the same text ("a.b", "a_b") in separate files.
+fn token_filename(name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(name.as_bytes());
     let s: String = name
         .chars()
         .map(|c| {
@@ -534,7 +573,7 @@ fn sanitize_filename(name: &str) -> String {
             }
         })
         .collect();
-    format!("{s}.json")
+    format!("{s}-{}.json", hex::encode(&digest[..8]))
 }
 
 #[cfg(test)]
@@ -559,10 +598,38 @@ mod tests {
 
     #[test]
     fn sanitize_prevents_traversal() {
-        assert_eq!(
-            sanitize_filename("../../etc/passwd"),
-            "______etc_passwd.json"
-        );
+        let name = token_filename("../../etc/passwd");
+        assert!(name.starts_with("______etc_passwd-"), "{name}");
+        assert!(!name.contains('/'));
+        assert_ne!(token_filename("a.b"), token_filename("a_b"));
+    }
+
+    #[tokio::test]
+    async fn tokens_are_not_loaded_for_another_server_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = PersistedTokens {
+            server_url: token_binding("https://mcp.one.example/mcp?key=x"),
+            access_token: "a".into(),
+            refresh_token: None,
+            expires_at_epoch: 0,
+            token_url: "https://t".into(),
+            client_id: "c".into(),
+            client_secret: None,
+        };
+        assert_eq!(saved.server_url, "https://mcp.one.example/mcp");
+        std::fs::write(
+            dir.path().join(token_filename("notes")),
+            serde_json::to_string(&saved).unwrap(),
+        )
+        .unwrap();
+        for (url, found) in [
+            ("https://mcp.one.example/mcp", true),
+            ("https://mcp.two.example/mcp", false),
+            ("https://mcp.one.example/other", false),
+        ] {
+            let loaded = load_tokens_from(dir.path(), "notes", url).await.unwrap();
+            assert_eq!(loaded.is_some(), found, "{url}");
+        }
     }
 
     #[test]
@@ -605,6 +672,7 @@ mod tests {
     #[test]
     fn persisted_tokens_round_trip() {
         let p = PersistedTokens {
+            server_url: "https://mcp.example/".into(),
             access_token: "a".into(),
             refresh_token: Some("r".into()),
             expires_at_epoch: 1700000000,
@@ -761,9 +829,19 @@ mod tests {
         // we rely on token_dir() returning ~/.dyson/tokens.  Instead, let's
         // just verify the function runs without error and check the actual
         // file permissions.
-        let _ = persist_tokens("perm-test-server", &response, "https://t", "cid", None).await;
+        let _ = persist_tokens(
+            "perm-test-server",
+            "https://mcp.example/",
+            &response,
+            "https://t",
+            "cid",
+            None,
+        )
+        .await;
 
-        let path = token_dir().unwrap().join("perm-test-server.json");
+        let path = token_dir()
+            .unwrap()
+            .join(token_filename("perm-test-server"));
         if path.exists() {
             let meta = std::fs::metadata(&path).unwrap();
             assert_eq!(

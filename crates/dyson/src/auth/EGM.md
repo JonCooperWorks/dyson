@@ -21,7 +21,7 @@ One composable `Auth` trait covers every HTTP auth boundary: adding credentials 
 
 ## Side Effects
 - Outbound HTTP to OAuth/OIDC metadata, registration, token, and JWKS endpoints [oauth.rs:discover_metadata, oauth.rs:exchange_code, oidc.rs:OidcAuth]
-- Persists OAuth tokens to `~/.dyson/tokens/<server>.json` (directory `0o700`, file `0o600` on Unix) [oauth.rs:persist_tokens, oauth.rs:load_tokens]
+- Persists OAuth tokens to `~/.dyson/tokens/<server>-<hash>.json`, bound to the server URL (directory `0o700`, file `0o600` on Unix) [oauth.rs:persist_tokens, oauth.rs:load_tokens]
 - Opens a temporary loopback HTTP listener for OAuth redirects [oauth.rs:start_callback_server]
 
 ## Verification
