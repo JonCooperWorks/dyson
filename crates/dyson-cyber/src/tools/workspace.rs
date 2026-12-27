@@ -9,9 +9,12 @@
 //! - no hidden component (one starting with `.`): `.git`, `.state` (a
 //!   run's scratch, where another run's hostile checkout lives), `.auth`
 //!   and the like are never a target;
-//! - not inside Glitch's own state, `/workspace/kb/testing` (every run's
-//!   directory) or `/workspace/kb/glitch` (agent sessions): scanning
-//!   another run's checkout is how a hostile repository reaches a launcher.
+//! - neither inside Glitch's own state nor a directory that holds it, such as
+//!   `/workspace` itself: `/workspace/kb/testing` (every run's directory),
+//!   `/workspace/kb/glitch` (agent sessions) and `/workspace/kb/ledger` (the
+//!   findings record). Scanning another run's checkout is how a hostile
+//!   repository reaches a launcher, and a scanner that can write its target
+//!   could rewrite the record.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -19,7 +22,11 @@ pub(crate) const ROOT: &str = "/workspace";
 /// The prefixes that make a target a local path.
 pub(crate) const LOCAL: [&str; 3] = ["./", "../", "/"];
 /// Glitch's own state under the workspace.
-pub(crate) const STATE: [&str; 2] = ["/workspace/kb/testing", "/workspace/kb/glitch"];
+pub(crate) const STATE: [&str; 3] = [
+    "/workspace/kb/testing",
+    "/workspace/kb/glitch",
+    "/workspace/kb/ledger",
+];
 
 pub(crate) fn is_local(target: &str) -> bool {
     LOCAL.iter().any(|prefix| target.starts_with(prefix))
@@ -72,9 +79,13 @@ pub(crate) fn resolve(target: &str, what: &str, hidden_ok: bool) -> Result<PathB
             "{what} must not be in a hidden directory or file (a name starting with '.')"
         ));
     }
-    if STATE.iter().any(|state| path.starts_with(state)) {
+    if STATE
+        .iter()
+        .any(|state| path.starts_with(state) || Path::new(state).starts_with(&path))
+    {
         return Err(format!(
-            "{what} must not be in Glitch's run or session directories ({ROOT}/kb/testing, {ROOT}/kb/glitch)"
+            "{what} must not be, or contain, Glitch's run, session or ledger directories ({}); name one project directory under {ROOT}",
+            STATE.join(", ")
         ));
     }
     Ok(path)
@@ -90,7 +101,6 @@ mod tests {
             ("./app", "/workspace/app"),
             ("./repo/../app", "/workspace/app"),
             ("/workspace/app/Dockerfile", "/workspace/app/Dockerfile"),
-            ("./", "/workspace"),
             ("./--config", "/workspace/--config"),
             ("./kb/notes", "/workspace/kb/notes"),
             ("./.git/../app", "/workspace/app"),
@@ -123,6 +133,13 @@ mod tests {
             "/workspace/kb/testing/0123456789abcdef0123456789abcdef/report",
             "./kb/glitch/session",
             "./x/../kb/testing/abc",
+            "./",
+            "/workspace",
+            "./app/..",
+            "./kb",
+            "./kb/",
+            "./kb/ledger",
+            "./kb/ledger/findings.jsonl",
         ] {
             assert!(resolve(input, "x", false).is_err(), "{input:?}");
         }

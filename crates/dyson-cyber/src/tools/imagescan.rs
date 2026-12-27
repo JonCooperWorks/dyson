@@ -393,12 +393,13 @@ mod tests {
         for (input, want) in [
             ("./infra/../k8s", "/workspace/k8s"),
             ("/workspace/app/Dockerfile", "/workspace/app/Dockerfile"),
-            ("./", "/workspace"),
         ] {
             let launch = Imagescan.launch(&json!({"target": input})).unwrap();
             assert_eq!(launch.argv[2], format!("--target={want}"), "{input}");
         }
         for input in [
+            "./",
+            "./kb",
             "../etc",
             "/etc/passwd",
             "/workspace/../etc",
