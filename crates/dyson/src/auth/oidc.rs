@@ -47,19 +47,23 @@ use dyson_common::oidc::{Jwk, JwkSet, decoding_key_from_jwk};
 use crate::auth::{Auth, AuthInfo};
 use dyson_core::error::{DysonError, Result};
 
-/// Minimum refresh gap between JWKS fetches.  A rotating IdP typically
-/// keeps old keys around for hours past rotation, so refreshing at
-/// most once every 5 minutes is plenty — and it rate-limits us against
-/// a broken `kid` that would otherwise hammer the discovery endpoint
-/// on every request.
+/// How long a fetched key set is used before it is fetched again.  This
+/// bounds how long a key the provider has withdrawn keeps verifying.
 const MIN_JWKS_REFRESH: Duration = Duration::from_secs(300);
 
-/// Minimum gap between refreshes forced by an unknown `kid`.  The `kid`
-/// comes from an unauthenticated token header, so without a floor every
-/// request carrying a made-up one costs an outbound JWKS fetch.  Shorter
-/// than `MIN_JWKS_REFRESH` so a token signed with a freshly rotated key
-/// is accepted within half a minute.
-const MIN_FORCED_JWKS_REFRESH: Duration = Duration::from_secs(30);
+/// Minimum gap between fetches once a set is cached, for an unknown `kid`
+/// and for a provider that fails.  The `kid` comes from an unauthenticated
+/// token header, so without a floor every request carrying a made-up one
+/// costs an outbound JWKS fetch.  Shorter than `MIN_JWKS_REFRESH` so a token
+/// signed with a freshly rotated key is accepted within half a minute.
+const MIN_JWKS_RETRY: Duration = Duration::from_secs(30);
+
+/// How long an old key set stays in use while the provider cannot be
+/// reached, so an outage there does not sign everybody out.
+const MAX_STALE_JWKS: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The shared client's own timeout is sized for LLM streaming.
+const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// OpenID Connect Provider Configuration — the subset we consume from
 /// `<issuer>/.well-known/openid-configuration`.  The spec ships many
@@ -115,10 +119,12 @@ pub struct OidcAuth {
     /// classic "jwt alg: none / hs256 with public key as secret" trap.
     algorithms: Vec<Algorithm>,
     jwks: Arc<RwLock<Option<JwksCache>>>,
-    /// When the last forced (kid-miss) fetch was attempted, successful
-    /// or not.  Separate from `JwksCache::fetched_at` so a failing JWKS
-    /// endpoint is throttled too, not retried on every request.
-    last_forced_refresh: std::sync::Mutex<Option<Instant>>,
+    /// When a cached set was last fetched again, successfully or not.
+    /// Separate from `JwksCache::fetched_at` so a failing JWKS endpoint is
+    /// throttled too, not retried on every request.
+    last_refresh_attempt: std::sync::Mutex<Option<Instant>>,
+    /// Held by the one request that is fetching the key set.
+    fetch_gate: tokio::sync::Mutex<()>,
     http: reqwest::Client,
 }
 
@@ -177,7 +183,8 @@ impl OidcAuth {
             allowed_sub,
             algorithms: algorithms.unwrap_or_else(|| vec![Algorithm::RS256]),
             jwks: Arc::new(RwLock::new(None)),
-            last_forced_refresh: std::sync::Mutex::new(None),
+            last_refresh_attempt: std::sync::Mutex::new(None),
+            fetch_gate: tokio::sync::Mutex::new(()),
             http,
         })
     }
@@ -212,36 +219,74 @@ impl OidcAuth {
         self.config.token_endpoint.as_deref()
     }
 
+    async fn jwks_age(&self) -> Option<Duration> {
+        let guard = self.jwks.read().await;
+        guard.as_ref().map(|cache| cache.fetched_at.elapsed())
+    }
+
+    /// Make sure a usable key set is cached.  A set older than
+    /// `MIN_JWKS_REFRESH` is fetched again, so a key the provider withdrew
+    /// stops verifying even when no token with a new `kid` ever arrives.
+    /// While the provider is unreachable the old set stays in use, up to
+    /// `MAX_STALE_JWKS`.
     async fn ensure_jwks(&self, need_refresh: bool) -> Result<()> {
-        if !need_refresh {
-            let guard = self.jwks.read().await;
-            if guard.is_some() {
-                return Ok(());
-            }
+        let age = self.jwks_age().await;
+        if !need_refresh && age.is_some_and(|age| age < MIN_JWKS_REFRESH) {
+            return Ok(());
         }
-        // Drop the read guard before taking the write guard.
-        let mut guard = self.jwks.write().await;
-        if let Some(cache) = guard.as_ref() {
-            if !need_refresh && cache.fetched_at.elapsed() < MIN_JWKS_REFRESH {
+        // One fetch at a time.  A request that can still use the old set does
+        // not wait for another's fetch, so a slow provider delays only one.
+        let _gate = if !need_refresh && age.is_some_and(|age| age < MAX_STALE_JWKS) {
+            match self.fetch_gate.try_lock() {
+                Ok(gate) => gate,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            self.fetch_gate.lock().await
+        };
+        // Whoever held the gate may have refreshed the set.
+        let age = self.jwks_age().await;
+        let usable = age.is_some_and(|age| age < MAX_STALE_JWKS);
+        if let Some(age) = age {
+            if !need_refresh && age < MIN_JWKS_REFRESH {
                 return Ok(());
             }
-            if need_refresh {
-                // Checked under the write guard, so concurrent kid misses
-                // serialise here and only the first one fetches.
-                let mut last = match self.last_forced_refresh.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
+            let mut last = match self.last_refresh_attempt.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if age < MIN_JWKS_RETRY || last.is_some_and(|at| at.elapsed() < MIN_JWKS_RETRY) {
+                return if usable {
+                    Ok(())
+                } else {
+                    Err(DysonError::Config(
+                        "jwks is out of date and the provider is unreachable".into(),
+                    ))
                 };
-                let recent = |at: Instant| at.elapsed() < MIN_FORCED_JWKS_REFRESH;
-                if recent(cache.fetched_at) || last.is_some_and(recent) {
-                    return Ok(());
-                }
-                *last = Some(Instant::now());
             }
+            *last = Some(Instant::now());
         }
+        match self.fetch_jwks().await {
+            Ok(jwks) => {
+                *self.jwks.write().await = Some(JwksCache {
+                    jwks,
+                    fetched_at: Instant::now(),
+                });
+                Ok(())
+            }
+            Err(error) if usable && !need_refresh => {
+                tracing::warn!(%error, "jwks refresh failed; keeping the previous key set");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_jwks(&self) -> Result<JwkSet> {
         let resp = self
             .http
             .get(&self.config.jwks_uri)
+            .timeout(JWKS_FETCH_TIMEOUT)
             .send()
             .await
             .map_err(|e| DysonError::Config(format!("jwks fetch failed: {e}")))?;
@@ -252,15 +297,9 @@ impl OidcAuth {
                 resp.status()
             )));
         }
-        let jwks: JwkSet = resp
-            .json()
+        resp.json()
             .await
-            .map_err(|e| DysonError::Config(format!("jwks parse failed: {e}")))?;
-        *guard = Some(JwksCache {
-            jwks,
-            fetched_at: Instant::now(),
-        });
-        Ok(())
+            .map_err(|e| DysonError::Config(format!("jwks parse failed: {e}")))
     }
 
     fn find_key<'a>(jwks: &'a JwkSet, kid: &str) -> Option<&'a Jwk> {
@@ -291,7 +330,7 @@ impl Auth for OidcAuth {
 
         // First try the cached JWKS; on `kid` miss, refresh once (IdP
         // might have rotated).  The refresh itself is rate-limited by
-        // `MIN_FORCED_JWKS_REFRESH`, so a stream of forged `kid`s costs at
+        // `MIN_JWKS_RETRY`, so a stream of forged `kid`s costs at
         // most one provider fetch per window.
         self.ensure_jwks(false).await?;
         let mut decoding = self.decoding_key_for(&kid).await?;
@@ -445,7 +484,8 @@ mod tests {
             allowed_sub: None,
             algorithms: vec![Algorithm::RS256],
             jwks: Arc::new(RwLock::new(None)),
-            last_forced_refresh: std::sync::Mutex::new(None),
+            last_refresh_attempt: std::sync::Mutex::new(None),
+            fetch_gate: tokio::sync::Mutex::new(()),
             http: crate::http::client().clone(),
         };
         let headers = hyper::HeaderMap::new();
@@ -515,7 +555,8 @@ mod tests {
                 jwks,
                 fetched_at: Instant::now(),
             }))),
-            last_forced_refresh: std::sync::Mutex::new(None),
+            last_refresh_attempt: std::sync::Mutex::new(None),
+            fetch_gate: tokio::sync::Mutex::new(()),
             http: crate::http::client().clone(),
         }
     }
@@ -924,7 +965,8 @@ mod tests {
                 // gate the kid-miss-driven refresh.
                 fetched_at: Instant::now() - std::time::Duration::from_secs(3600),
             }))),
-            last_forced_refresh: std::sync::Mutex::new(None),
+            last_refresh_attempt: std::sync::Mutex::new(None),
+            fetch_gate: tokio::sync::Mutex::new(()),
             http: crate::http::client().clone(),
         };
 
@@ -940,6 +982,83 @@ mod tests {
         );
         let info = auth.validate_request(&header_with(&token)).await.unwrap();
         assert_eq!(info.identity, "oidc");
+    }
+
+    fn hs256_jwks(kid: &str, secret: &[u8]) -> serde_json::Value {
+        let k = base64::engine::general_purpose::STANDARD.encode(secret);
+        serde_json::json!({"keys": [{"kid": kid, "kty": "oct", "alg": "HS256", "k": k}]})
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_key_stops_verifying_once_the_set_expires() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(hs256_jwks("k2", b"new")))
+            .mount(&server)
+            .await;
+        let mut auth = hs256_auth(
+            "k1",
+            b"leaked",
+            "aud",
+            "https://idp",
+            vec![],
+            vec![Algorithm::HS256],
+        );
+        auth.config.jwks_uri = format!("{}/jwks", server.uri());
+        let token = mint_hs256_token(
+            "k1",
+            b"leaked",
+            serde_json::json!({
+                "iss": "https://idp", "aud": "aud", "sub": "x", "exp": now_secs() + 60,
+            }),
+        );
+        // Fresh set: no fetch.
+        assert!(auth.validate_request(&header_with(&token)).await.is_ok());
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        auth.jwks.write().await.as_mut().unwrap().fetched_at =
+            Instant::now() - MIN_JWKS_REFRESH - Duration::from_secs(1);
+        assert!(auth.validate_request(&header_with(&token)).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_provider_keeps_the_old_keys_and_is_not_hammered() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let mut auth = hs256_auth(
+            "k1",
+            b"s",
+            "aud",
+            "https://idp",
+            vec![],
+            vec![Algorithm::HS256],
+        );
+        auth.config.jwks_uri = format!("{}/jwks", server.uri());
+        auth.jwks.write().await.as_mut().unwrap().fetched_at =
+            Instant::now() - MIN_JWKS_REFRESH - Duration::from_secs(1);
+        let token = mint_hs256_token(
+            "k1",
+            b"s",
+            serde_json::json!({
+                "iss": "https://idp", "aud": "aud", "sub": "x", "exp": now_secs() + 60,
+            }),
+        );
+        for _ in 0..5 {
+            assert!(auth.validate_request(&header_with(&token)).await.is_ok());
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // Not for ever: past the stale limit the old keys are refused.
+        if let Some(long_ago) = Instant::now().checked_sub(MAX_STALE_JWKS) {
+            auth.jwks.write().await.as_mut().unwrap().fetched_at = long_ago;
+            assert!(auth.validate_request(&header_with(&token)).await.is_err());
+        }
     }
 
     #[tokio::test]
