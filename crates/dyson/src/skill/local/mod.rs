@@ -252,6 +252,11 @@ impl LocalSkill {
     }
 }
 
+/// The description a skill file itself states; empty when it has none.
+pub(crate) fn description_of(content: &str) -> String {
+    extract_description_and_body(content.trim()).0
+}
+
 /// Extract `(description, body)` from a non-empty, already-trimmed skill file.
 ///
 /// This is infallible: it always returns a non-empty body.  If the heuristics

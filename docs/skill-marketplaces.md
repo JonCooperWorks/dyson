@@ -278,7 +278,9 @@ The tool exposes operation-based input:
 
 - `list_sources`: show configured marketplaces and cache status.
 - `list`: list skills from one marketplace or all marketplaces.
-- `show`: return metadata and the first part of `SKILL.md` for review.
+- `show`: return metadata and `SKILL.md` for review, in pages. The `sha256`
+  that `install` needs comes with the last page, so it is never given for text
+  that was not shown.
 - `install`: validate and copy the skill into `skills/<name>/`.
 - `update`: replace an installed marketplace skill if the source has a newer
   version or if `version` is explicitly requested.

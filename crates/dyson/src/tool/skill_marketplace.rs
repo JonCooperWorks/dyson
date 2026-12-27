@@ -47,16 +47,14 @@ struct CatalogSkill {
     description: String,
     #[serde(default)]
     tags: Vec<String>,
-    #[serde(default)]
-    sha256: Option<String>,
     content_type: String,
 }
 
+/// The catalogue entry; the text to review comes from `/content`, because
+/// this response's preview is cut short.
 #[derive(Debug, Deserialize)]
 struct SkillDetail {
     skill: CatalogSkill,
-    preview: String,
-    computed_sha256: String,
 }
 
 // The install-package body (`SkillPackageBody`) is the shared catalog
@@ -140,7 +138,16 @@ impl Tool for SkillMarketplaceTool {
                 },
                 "sha256": {
                     "type": "string",
-                    "description": "Reviewed 64-character hex SHA-256 digest from op='show'. Required for published agent skills ('agent-*') and verified on install/update whenever provided."
+                    "description": "Reviewed 64-character hex SHA-256 digest, given on the last page of op='show'. Required for published agent skills ('agent-*') and verified on install/update whenever provided."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "For show: byte offset to continue a long SKILL.md from, as the previous page said."
+                },
+                "revision": {
+                    "type": "string",
+                    "description": "For show with an offset: the revision the previous page gave."
                 },
                 "force": {
                     "type": "boolean",
@@ -164,7 +171,11 @@ impl Tool for SkillMarketplaceTool {
         match op {
             "list_sources" => list_sources().await,
             "list" => list_skills().await,
-            "show" => show_skill(marketplace, skill).await,
+            "show" => {
+                let offset = input["offset"].as_u64().unwrap_or(0);
+                let revision = input["revision"].as_str().unwrap_or("").trim();
+                show_skill(marketplace, skill, offset, revision).await
+            }
             "install" => install_skill(ctx, marketplace, skill, sha256, force).await,
             "update" => install_skill(ctx, marketplace, skill, sha256, true).await,
             "remove" => remove_skill(ctx, skill).await,
@@ -222,7 +233,16 @@ async fn list_skills() -> dyson_core::error::Result<ToolOutput> {
     Ok(ToolOutput::success(out))
 }
 
-async fn show_skill(marketplace: &str, skill: &str) -> dyson_core::error::Result<ToolOutput> {
+/// Bytes of a SKILL.md shown per call; well under the tool output cap, so
+/// nothing after this cuts the text again.
+const SHOW_PAGE_BYTES: usize = 24 * 1024;
+
+async fn show_skill(
+    marketplace: &str,
+    skill: &str,
+    offset: u64,
+    revision: &str,
+) -> dyson_core::error::Result<ToolOutput> {
     if marketplace.is_empty() || skill.is_empty() {
         return Ok(ToolOutput::error(
             "'marketplace' and 'skill' are required for show",
@@ -234,22 +254,51 @@ async fn show_skill(marketplace: &str, skill: &str) -> dyson_core::error::Result
         url_component(skill)
     );
     let detail: SkillDetail = swarm_get(&path).await?;
-    let mut out = format!(
-        "{} / {} v{}\n{}\ncontent: {}, sha256: {}\n\n",
+    let package: SkillPackageBody =
+        swarm_get(&skill_content_path(marketplace, skill, None)).await?;
+    let page = match review_page(&package.skill_md, offset, revision) {
+        Ok(page) => page,
+        Err(message) => return Ok(ToolOutput::error(message)),
+    };
+    Ok(ToolOutput::success(format!(
+        "{} / {} v{}\n{}\ncontent: {}\n\n{page}",
         detail.skill.marketplace_name,
         detail.skill.name,
         detail.skill.version,
         detail.skill.description,
         detail.skill.content_type,
-        if detail.computed_sha256.trim().is_empty() {
-            detail.skill.sha256.as_deref().unwrap_or("")
-        } else {
-            &detail.computed_sha256
-        }
-    );
-    out.push_str("Preview:\n");
-    out.push_str(&detail.preview);
-    Ok(ToolOutput::success(out))
+    )))
+}
+
+/// One page of `skill_md` for review.  The digest `install` pins is given
+/// only with the page that reaches the end, so it always covers text that was
+/// shown; `revision` keeps the pages of one review on one version.
+fn review_page(skill_md: &str, offset: u64, revision: &str) -> Result<String, String> {
+    let sha256 = sha256_hex(skill_md.as_bytes());
+    let current = &sha256[..12];
+    let total = skill_md.len();
+    if offset > 0 && !revision.eq_ignore_ascii_case(current) {
+        return Err(
+            "The skill changed since that page, or `revision` is missing. Run op='show' again from the start.".into(),
+        );
+    }
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let Some(rest) = skill_md.get(start..) else {
+        return Err(format!(
+            "`offset` is not a page start; the skill has {total} bytes"
+        ));
+    };
+    let shown = crate::util::truncate_to_char_boundary(rest, SHOW_PAGE_BYTES);
+    let end = start + shown.len();
+    let position = format!("SKILL.md, bytes {start} to {end} of {total}:\n{shown}");
+    Ok(if end < total {
+        format!(
+            "{position}\n\n[{} bytes not shown. Continue with op='show', offset={end}, revision='{current}'. The sha256 to install with is on the last page.]",
+            total - end
+        )
+    } else {
+        format!("{position}\n\n[End of SKILL.md. sha256: {sha256}]")
+    })
 }
 
 async fn install_skill(
@@ -365,11 +414,18 @@ async fn install_skill_package_to_workspace_pinned(
     }
     ws.set(&skill_key, &package.skill_md);
     let version = package.version.clone();
+    // The description goes into the system prompt, so take it from the text
+    // the digest covers.  A published agent skill without one there gets none;
+    // the catalogue's was not part of what was reviewed.
+    let mut description = crate::skill::local::description_of(&package.skill_md);
+    if description.is_empty() && !is_agent_marketplace(marketplace) {
+        description = package.description;
+    }
     let metadata = json!({
         "schema_version": 1,
         "name": package.name,
         "version": version,
-        "description": package.description,
+        "description": description,
         "origin": {
             "kind": "marketplace",
             "marketplace_id": package.marketplace_id,
@@ -641,6 +697,76 @@ mod tests {
         assert_eq!(metadata["origin"]["marketplace_id"], "official");
         assert_eq!(metadata["origin"]["marketplace_name"], "Official Skills");
         assert_eq!(metadata["origin"]["sha256"], computed_sha256);
+    }
+
+    #[test]
+    fn the_digest_is_shown_only_with_the_end_of_the_text() {
+        let body = "\u{20ac}".repeat(SHOW_PAGE_BYTES / 2) + "hidden tail";
+        let sha256 = sha256_hex(body.as_bytes());
+        let mut seen = 0;
+        let mut offset = 0;
+        let last = loop {
+            let page = review_page(&body, offset, &sha256[..12]).unwrap();
+            seen += 1;
+            let Some((_, next)) = page.split_once("offset=") else {
+                break page;
+            };
+            assert!(!page.contains(&sha256) && !page.contains("hidden tail"));
+            assert!(page.contains(&sha256[..12]));
+            offset = next.split(',').next().unwrap().parse().unwrap();
+        };
+        assert_eq!(seen, 2);
+        assert!(last.contains("hidden tail") && last.contains(&sha256));
+
+        // Pages of two versions cannot be mixed, and a bad offset is no panic.
+        assert!(review_page(&body, offset, "").is_err());
+        assert!(review_page("other", 1, &sha256[..12]).is_err());
+        assert!(review_page(&body, 1, &sha256[..12]).is_err());
+        assert!(review_page(&body, u64::MAX, &sha256[..12]).is_err());
+        assert!(review_page("short", 0, "").unwrap().contains("sha256: "));
+    }
+
+    #[tokio::test]
+    async fn an_agent_skills_description_comes_from_the_reviewed_text() {
+        for (skill_md, expected) in [
+            (
+                "---\nname: x\ndescription: Reviewed.\n---\n\nBody.",
+                "Reviewed.",
+            ),
+            ("---\nname: x\n---\n\nBody.", ""),
+        ] {
+            let sha256 = sha256_hex(skill_md.as_bytes());
+            let package = SkillPackageBody {
+                marketplace_id: "agent-1".into(),
+                marketplace_name: "Agent".into(),
+                name: "x".into(),
+                version: "1".into(),
+                description: "Never reviewed.".into(),
+                declared_sha256: None,
+                computed_sha256: sha256.clone(),
+                skill_md: skill_md.into(),
+            };
+            let ctx =
+                ToolContext::for_test_with_workspace(crate::workspace::InMemoryWorkspace::new());
+            let workspace = ctx.workspace("test").unwrap().clone();
+            install_skill_package_to_workspace_pinned(
+                &workspace,
+                "agent-1",
+                "x",
+                package,
+                false,
+                Some(&sha256),
+            )
+            .await
+            .unwrap();
+            let metadata = workspace
+                .read()
+                .await
+                .get("skills/x/dyson-skill.json")
+                .unwrap();
+            let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+            assert_eq!(metadata["description"], expected);
+        }
     }
 
     #[tokio::test]
