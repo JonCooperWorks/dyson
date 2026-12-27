@@ -54,6 +54,7 @@ pub mod bulk_edit;
 pub mod dependency_scan;
 pub mod edit_file;
 pub mod export_conversation;
+mod html_text;
 pub mod human_input;
 pub mod image_generate;
 pub mod kb_search;

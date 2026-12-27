@@ -59,6 +59,16 @@ pub fn persist_background_result(
     Ok(msgs)
 }
 
+/// The registry's short label for a prompt.  The prompt is a stranger's
+/// chat text, so the cut must land on a character boundary.
+fn preview_prompt(prompt: &str) -> String {
+    if prompt.len() > 100 {
+        format!("{}...", crate::agent::result_formatter::preview(prompt, 97))
+    } else {
+        prompt.to_string()
+    }
+}
+
 pub(crate) async fn spawn_background_agent(
     prompt: &str,
     settings: &Settings,
@@ -71,11 +81,7 @@ pub(crate) async fn spawn_background_agent(
 
     let cancel = CancellationToken::new();
 
-    let prompt_preview = if prompt.len() > 100 {
-        format!("{}...", &prompt[..97])
-    } else {
-        prompt.to_string()
-    };
+    let prompt_preview = preview_prompt(prompt);
 
     let id = match bg_registry.allocate(prompt_preview.clone(), cancel.clone()) {
         Ok(id) => id,
@@ -149,5 +155,18 @@ pub(crate) async fn spawn_background_agent(
         id,
         prompt_preview,
         chat_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_prompt;
+
+    #[test]
+    fn a_multibyte_character_at_the_cut_does_not_panic() {
+        // 96 ASCII bytes and two 3-byte characters: byte 97 is inside the first.
+        let prompt = "a".repeat(96) + "\u{20ac}\u{20ac}";
+        assert_eq!(preview_prompt(&prompt), "a".repeat(96) + "...");
+        assert_eq!(preview_prompt("short \u{20ac}"), "short \u{20ac}");
     }
 }

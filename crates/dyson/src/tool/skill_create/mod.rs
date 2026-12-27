@@ -493,12 +493,14 @@ fn append_improvements(existing: &str, new_description: &str, new_instructions: 
     } else {
         // Malformed — infer frontmatter boundary and reconstruct properly.
         let mut fm_end = 0;
-        for line in after_open.lines() {
+        // `split_inclusive` keeps each line's own ending, so the count is exact
+        // for CRLF files and for a last line without a newline.
+        for line in after_open.split_inclusive('\n') {
             let t = line.trim();
             if t.is_empty() || !t.contains(':') {
                 break;
             }
-            fm_end += line.len() + 1;
+            fm_end += line.len();
         }
         if fm_end > 0 {
             let mut new_frontmatter = String::new();

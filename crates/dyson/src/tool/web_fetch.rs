@@ -2,11 +2,10 @@
 // WebFetchTool — fetch a URL and return clean extracted text.
 //
 // Saves tokens compared to `curl` via bash by stripping HTML tags, scripts,
-// and styles, returning only readable text content.  Uses `nanohtml2text`
-// (zero dependencies) for HTML-to-text conversion.
+// and styles, returning only readable text content (see `html_text`).
 //
 // Supported content types:
-//   - text/html  → stripped to plain text via nanohtml2text
+//   - text/html  → stripped to plain text
 //   - text/plain → returned as-is
 //   - application/json → pretty-printed
 //   - application/pdf → text extracted as Markdown via unpdf
@@ -285,11 +284,16 @@ impl Tool for WebFetchTool {
                 )));
             }
             text
+        } else if content_type.contains("text/html") {
+            // Off the async worker: a page may be up to MAX_BODY_BYTES.
+            tokio::task::spawn_blocking(move || {
+                super::html_text::html_to_text(&String::from_utf8_lossy(&body_bytes))
+            })
+            .await
+            .map_err(|e| DysonError::tool("web_fetch", format!("HTML task panicked: {e}")))?
         } else {
             let body_str = String::from_utf8_lossy(&body_bytes);
-            if content_type.contains("text/html") {
-                nanohtml2text::html2text(&body_str)
-            } else if content_type.contains("application/json") {
+            if content_type.contains("application/json") {
                 // Try to pretty-print; fall back to raw.
                 match serde_json::from_str::<serde_json::Value>(&body_str) {
                     Ok(val) => {
@@ -444,7 +448,7 @@ mod tests {
         let html = "<html><head><title>Test</title><script>var x=1;</script>\
                      <style>body{color:red}</style></head>\
                      <body><h1>Hello</h1><p>World</p></body></html>";
-        let text = nanohtml2text::html2text(html);
+        let text = crate::tool::html_text::html_to_text(html);
         assert!(text.contains("Hello"));
         assert!(text.contains("World"));
         assert!(!text.contains("<h1>"));

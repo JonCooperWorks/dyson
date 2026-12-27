@@ -136,7 +136,7 @@ tool's name and description are listed so the LLM knows what's available.
 
 ## WebFetchTool
 
-Fetches a URL and returns clean extracted text. HTML pages are stripped of tags, scripts, and styles via `nanohtml2text`. Also handles `text/plain` and `application/json` (pretty-printed). Always available — no configuration needed.
+Fetches a URL and returns clean extracted text. HTML pages are stripped of tags, scripts, and styles. Also handles `text/plain` and `application/json` (pretty-printed). Always available — no configuration needed.
 
 Input: `{ "url": "https://...", "max_length": 50000 }`.
 

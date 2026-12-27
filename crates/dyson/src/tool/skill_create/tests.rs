@@ -428,3 +428,20 @@ async fn journals_creation() {
     let journal = files.iter().find(|f| f.starts_with("memory/"));
     assert!(journal.is_some(), "Expected a journal entry to be created");
 }
+
+#[test]
+fn append_improvements_handles_unclosed_frontmatter_to_the_last_byte() {
+    // No final newline: every line to the end is frontmatter.
+    let improved = append_improvements("---\nname: x\ndescription: y", "New", "Step.");
+    assert!(improved.starts_with("---\nname: x\ndescription: New\n---\n"));
+    assert!(improved.contains("## Improvements\n\nStep."));
+
+    // CRLF before a multi-byte character.
+    let improved = append_improvements(
+        "---\r\nname: x\r\ndescription: y\r\n\u{20ac}uro body",
+        "New",
+        "Step.",
+    );
+    assert!(improved.contains("description: New\n"));
+    assert!(improved.contains("---\n\n\u{20ac}uro body\n"));
+}
